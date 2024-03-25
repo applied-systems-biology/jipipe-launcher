@@ -4,11 +4,11 @@
     <parent>
         <artifactId>pom-jipipe-launcher</artifactId>
         <groupId>org.hkijena</groupId>
-        <version>1.0.0</version>
+        <version>1.0.5</version>
     </parent>
 
     <artifactId>jipipe-launcher-common</artifactId>
-    <version>1.0.0</version>
+    <version>1.0.5</version>
 
     <name>jipipe-launcher-common</name>
     <description>JIPipe Launcher Common API</description>
