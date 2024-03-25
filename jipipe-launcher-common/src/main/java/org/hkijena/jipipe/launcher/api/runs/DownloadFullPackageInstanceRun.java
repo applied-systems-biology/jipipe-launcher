@@ -17,10 +17,12 @@ public class DownloadFullPackageInstanceRun extends AbstractJIPipeRunnable {
 
     private final JIPipeInstance instance;
     private final JIPipeInstanceDownload download;
+    private final String customName;
 
-    public DownloadFullPackageInstanceRun(JIPipeInstance instance, JIPipeInstanceDownload download) {
+    public DownloadFullPackageInstanceRun(JIPipeInstance instance, JIPipeInstanceDownload download, String customName) {
         this.instance = instance;
         this.download = download;
+        this.customName = customName;
     }
 
     @Override
@@ -40,7 +42,7 @@ public class DownloadFullPackageInstanceRun extends AbstractJIPipeRunnable {
 
         // Determine target path
         Path absoluteInstallationPath = JIPipeLauncherCommons.getInstance().findNewInstanceDirectory(
-                instance.getName().toLowerCase() + "-" + instance.getVersion());
+                instance.getName().toLowerCase() + "-" + instance.getVersion() + (customName != null ? "-" + customName : ""));
 
         // Extract archive
         progressInfo.log("Extracting archive ... " + downloadResult.getOutputFile());

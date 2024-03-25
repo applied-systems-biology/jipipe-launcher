@@ -48,8 +48,9 @@ public class UpdateUpdaterRun extends AbstractJIPipeRunnable {
         }
 
         boolean needsUpdate = false;
-        if(!Files.exists(JIPipeLauncherCommons.getInstance().getUpdaterJarPath()) || !Files.isRegularFile(JIPipeLauncherCommons.getInstance().getUpdaterJarSha1Path())) {
-            getProgressInfo().log(JIPipeLauncherCommons.getInstance().getUpdaterJarPath() + " does not exist / not tagged with SHA1 -> download installer");
+        Path targetFile = JIPipeLauncherCommons.getInstance().getUpdaterJarPath();
+        if(!Files.exists(targetFile) || !Files.isRegularFile(JIPipeLauncherCommons.getInstance().getUpdaterJarSha1Path())) {
+            getProgressInfo().log(targetFile + " does not exist / not tagged with SHA1 -> download installer");
             needsUpdate = true;
         }
         else {
@@ -76,22 +77,47 @@ public class UpdateUpdaterRun extends AbstractJIPipeRunnable {
         }
 
         // Create directories
-        PathUtils.ensureParentDirectoriesExist(JIPipeLauncherCommons.getInstance().getUpdaterJarPath());
+        PathUtils.ensureParentDirectoriesExist(targetFile);
 
         {
             JIPipeInstanceDownloadResult downloadResult = installerDownload.download(getProgressInfo());
 
+            // Check the download result
+            if(!Files.exists(downloadResult.getOutputFile()) || downloadResult.getOutputFile().toFile().length() <= 0) {
+                throw new RuntimeException("Downloaded file seems to be invalid!");
+            }
+
+            // Backup the old updater
+            Path backupFile = targetFile.getParent().resolve(targetFile.getFileName() + ".backup");
+
+            if(Files.exists(backupFile)) {
+                try {
+                    Files.delete(backupFile);
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            }
+            if(Files.exists(targetFile)) {
+                try {
+                    Files.copy(targetFile, backupFile);
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            }
+
             // Delete old installer
             try {
-                Files.deleteIfExists(JIPipeLauncherCommons.getInstance().getUpdaterJarPath());
+                Files.deleteIfExists(targetFile);
             } catch (IOException e) {
+                restoreBackup(backupFile, targetFile);
                 throw new RuntimeException(e);
             }
 
             // Copy new installer
             try {
-                Files.copy(downloadResult.getOutputFile(), JIPipeLauncherCommons.getInstance().getUpdaterJarPath());
+                Files.copy(downloadResult.getOutputFile(), targetFile);
             } catch (IOException e) {
+                restoreBackup(backupFile, targetFile);
                 throw new RuntimeException(e);
             }
 
@@ -109,6 +135,24 @@ public class UpdateUpdaterRun extends AbstractJIPipeRunnable {
                     installerDownload.getSha1().getBytes(StandardCharsets.UTF_8), StandardOpenOption.CREATE);
         } catch (IOException e) {
             throw new RuntimeException(e);
+        }
+    }
+
+    private void restoreBackup(Path backupFile, Path targetFile) {
+        if(Files.exists(backupFile)) {
+            if(Files.exists(targetFile)) {
+                try {
+                    Files.delete(targetFile);
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+
+                try {
+                    Files.copy(backupFile, targetFile);
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            }
         }
     }
 }

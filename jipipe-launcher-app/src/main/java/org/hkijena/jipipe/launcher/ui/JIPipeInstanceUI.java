@@ -219,7 +219,7 @@ public class JIPipeInstanceUI extends ImageFrame implements JIPipeWorkbenchAcces
                 installNewMenu.add(UIUtils.createMenuItem(download.getName(),
                         download.renderUrl(),
                         UIUtils.getIconFromResources("actions/cm_packfiles.png"),
-                        () -> install(download)));
+                        () -> installAdditional(download)));
             }
             popupMenu.add(installNewMenu);
         }
@@ -241,6 +241,16 @@ public class JIPipeInstanceUI extends ImageFrame implements JIPipeWorkbenchAcces
                     instance.startJIPipe(new DefaultExecuteResultHandler());
                 });
         buttonPanel.add(runJIPipeButton);
+    }
+
+    private void installAdditional(JIPipeInstanceDownload download) {
+        String newName = JOptionPane.showInputDialog(this, "Please set the custom name of the additional instance");
+        if(!StringUtils.isNullOrEmpty(newName)) {
+            if (download.getType() == JIPipeInstanceDownloadType.FullPackage) {
+                DownloadFullPackageInstanceRun run = new DownloadFullPackageInstanceRun(instance, download, newName);
+                JIPipeRunExecuterUI.runInDialog(getWorkbench(), this, run);
+            }
+        }
     }
 
     private void switchInstalledInstanceVersionZip() {
@@ -423,7 +433,7 @@ public class JIPipeInstanceUI extends ImageFrame implements JIPipeWorkbenchAcces
 
     private void install(JIPipeInstanceDownload download) {
         if (download.getType() == JIPipeInstanceDownloadType.FullPackage) {
-            DownloadFullPackageInstanceRun run = new DownloadFullPackageInstanceRun(instance, download);
+            DownloadFullPackageInstanceRun run = new DownloadFullPackageInstanceRun(instance, download, null);
             JIPipeRunExecuterUI.runInDialog(getWorkbench(), this, run);
         }
     }
