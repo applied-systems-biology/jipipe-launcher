@@ -64,6 +64,7 @@ cp -f "$PWD/../share/jipipe-installer/jipipe128.png" "$ICONS_DIR/128x128/apps/ji
 # =================================================================
 echo "90"
 echo "# Creating application launcher entry ..."
+mkdir -p "$APPS_DIR"
 cat <<EOF > "$APPS_DIR/jipipe-launcher.desktop"
 [Desktop Entry]
 Name=JIPipe
