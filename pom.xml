@@ -190,7 +190,7 @@ See the LICENSE file provided with this code for the full license.
             <dependency>
                 <groupId>com.github.vatbub</groupId>
                 <artifactId>mslinks</artifactId>
-                <version>1.0.6</version>
+                <version>1.0.5</version>
             </dependency>
             <dependency>
                 <groupId>org.hkijena</groupId>
