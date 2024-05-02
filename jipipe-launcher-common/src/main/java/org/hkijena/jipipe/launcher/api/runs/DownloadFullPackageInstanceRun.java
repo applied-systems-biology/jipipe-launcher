@@ -63,6 +63,10 @@ public class DownloadFullPackageInstanceRun extends AbstractJIPipeRunnable {
         // Register the instance
         JIPipeInstance newInstance = new JIPipeInstance(instance);
         newInstance.setInstallDirectory(absoluteInstallationPath);
+        if(customName != null) {
+            newInstance.setName(customName);
+            newInstance.setCustomized(true);
+        }
         JIPipeLauncherCommons.getInstance().addInstalledInstance(newInstance);
 
 
