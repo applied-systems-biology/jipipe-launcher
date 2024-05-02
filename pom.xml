@@ -15,7 +15,7 @@ See the LICENSE file provided with this code for the full license.
     <packaging>pom</packaging>
     <groupId>org.hkijena</groupId>
     <artifactId>pom-jipipe-launcher</artifactId>
-    <version>1.0.5</version>
+    <version>1.0.6</version>
     <name>jipipe-launcher</name>
     <description>JIPipe Launcher</description>
     <url>https://www.jipipe.org/</url>
@@ -190,7 +190,7 @@ See the LICENSE file provided with this code for the full license.
             <dependency>
                 <groupId>com.github.vatbub</groupId>
                 <artifactId>mslinks</artifactId>
-                <version>1.0.5</version>
+                <version>1.0.6</version>
             </dependency>
             <dependency>
                 <groupId>org.hkijena</groupId>
