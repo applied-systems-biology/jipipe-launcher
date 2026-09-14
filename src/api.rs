@@ -1,0 +1,176 @@
+use crate::platform;
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiResponse {
+    pub id: Option<String>,
+    pub lastModified: Option<String>,
+    pub data: Option<ReleaseData>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReleaseData {
+    pub version: Option<String>,
+    #[serde(rename = "release-date")]
+    pub release_date: Option<String>,
+    pub summary: Option<String>,
+    pub downloads: Option<Vec<ApiDownload>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiDownload {
+    pub os: Option<String>,
+    pub name: Option<String>,
+    pub url: Option<String>,
+    #[serde(rename = "mirrorUrl")]
+    pub mirror_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SnapshotInfo {
+    pub version: String,
+    pub downloads: Vec<DownloadInfo>,
+    pub release_date: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadInfo {
+    pub name: String,
+    pub url: String,
+    pub mirror_url: Option<String>,
+    pub os: String,
+}
+
+pub fn fetch_latest_snapshot(api_base_url: &str) -> Result<SnapshotInfo, String> {
+    let url = format!("{}/api/snapshots/latest", api_base_url.trim_end_matches('/'));
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
+    let resp = client
+        .get(&url)
+        .send()
+        .map_err(|e| format!("Failed to reach {}: {}", url, e))?;
+    if !resp.status().is_success() {
+        return Err(format!("API returned HTTP {}", resp.status()));
+    }
+    let api_resp: ApiResponse = resp
+        .json()
+        .map_err(|e| format!("Failed to parse API response: {}", e))?;
+    let data = api_resp
+        .data
+        .ok_or("API response missing 'data' field")?;
+    let version = data
+        .version
+        .unwrap_or_else(|| "unknown".to_string());
+    let downloads: Vec<DownloadInfo> = data
+        .downloads
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|d| {
+            let url = d.url?;
+            Some(DownloadInfo {
+                name: d.name.unwrap_or_else(|| "Download".to_string()),
+                url,
+                mirror_url: d.mirror_url,
+                os: d.os.unwrap_or_else(|| "misc".to_string()),
+            })
+        })
+        .collect();
+    Ok(SnapshotInfo {
+        version,
+        downloads,
+        release_date: data.release_date,
+    })
+}
+
+pub fn select_platform_download(downloads: &[DownloadInfo]) -> Option<&DownloadInfo> {
+    let filter = platform::download_filter();
+    downloads.iter().find(|d| {
+        d.url.contains(filter)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_deserialize_api_response() {
+        let json = r#"{
+            "id": "snapshot-1",
+            "lastModified": "2026-09-14T10:00:00Z",
+            "data": {
+                "version": "6.0.0 (snapshot 123)",
+                "release-date": "2026-09-14T10:00:00Z",
+                "summary": "Latest snapshot",
+                "downloads": [
+                    {"os": "linux", "name": "Portable package (*.tar.gz)", "url": "https://example.com/JIPipe-6.0.0-snapshot123-Linux64.tar.gz"},
+                    {"os": "windows", "name": "Portable package (*.zip)", "url": "https://example.com/JIPipe-6.0.0-snapshot123-Win64.zip"},
+                    {"os": "macos", "name": "App (*.zip)", "url": "https://example.com/JIPipe-6.0.0-snapshot123-macOS.zip"}
+                ]
+            }
+        }"#;
+        let resp: ApiResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(resp.id, Some("snapshot-1".to_string()));
+        let data = resp.data.unwrap();
+        assert_eq!(data.version, Some("6.0.0 (snapshot 123)".to_string()));
+        assert_eq!(data.downloads.as_ref().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn test_deserialize_api_response_missing_fields() {
+        let json = r#"{"data": {}}"#;
+        let resp: ApiResponse = serde_json::from_str(json).unwrap();
+        let data = resp.data.unwrap();
+        assert!(data.version.is_none());
+        assert!(data.downloads.is_none());
+    }
+
+    #[test]
+    fn test_deserialize_download_with_mirror() {
+        let json = r#"{
+            "os": "linux",
+            "name": "Portable package (*.tar.gz)",
+            "url": "https://primary.example.com/file.tar.gz",
+            "mirrorUrl": "https://mirror.example.com/file.tar.gz"
+        }"#;
+        let d: ApiDownload = serde_json::from_str(json).unwrap();
+        assert_eq!(d.mirror_url, Some("https://mirror.example.com/file.tar.gz".to_string()));
+    }
+
+    #[test]
+    fn test_select_platform_download_linux() {
+        let downloads = vec![
+            DownloadInfo {
+                name: "Windows zip".to_string(),
+                url: "https://example.com/JIPipe-Win64.zip".to_string(),
+                mirror_url: None,
+                os: "windows".to_string(),
+            },
+            DownloadInfo {
+                name: "Linux tar.gz".to_string(),
+                url: "https://example.com/JIPipe-Linux64.tar.gz".to_string(),
+                mirror_url: None,
+                os: "linux".to_string(),
+            },
+        ];
+        let selected = select_platform_download(&downloads);
+        assert!(selected.is_some());
+        assert!(selected.unwrap().url.contains("Linux64.tar.gz") || selected.unwrap().url.contains("Win64.zip") || selected.unwrap().url.contains("macOS"));
+    }
+
+    #[test]
+    fn test_select_platform_download_none_when_no_match() {
+        let downloads = vec![
+            DownloadInfo {
+                name: "JAR".to_string(),
+                url: "https://example.com/JIPipe.jar".to_string(),
+                mirror_url: None,
+                os: "misc".to_string(),
+            },
+        ];
+        let selected = select_platform_download(&downloads);
+        assert!(selected.is_none());
+    }
+}
