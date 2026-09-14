@@ -65,7 +65,7 @@ pub fn download_filter() -> &'static str {
     match current_platform() {
         Platform::Linux => "Linux64.tar.gz",
         Platform::Windows => "Win64.zip",
-        Platform::Macos => "macOS",
+        Platform::Macos => "macOS.zip",
     }
 }
 

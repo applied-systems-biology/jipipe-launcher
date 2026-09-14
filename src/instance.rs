@@ -32,7 +32,10 @@ pub fn install_instance(archive_path: &Path) -> Result<PathBuf, String> {
     flatten_if_single_subdir(&temp_dir)?;
 
     // Remove old instance directory if it exists
-    let old_dir = instance_dir.parent().unwrap().join("snapshot-old");
+    let parent = instance_dir
+        .parent()
+        .ok_or_else(|| "Invalid instance directory path: no parent".to_string())?;
+    let old_dir = parent.join("snapshot-old");
     if old_dir.exists() {
         fs::remove_dir_all(&old_dir)
             .map_err(|e| format!("Failed to remove old backup directory: {}", e))?;
@@ -78,7 +81,10 @@ fn flatten_if_single_subdir(dir: &Path) -> Result<(), String> {
             .collect();
 
         for entry in inner_entries {
-            let dest = dir.join(entry.file_name().unwrap());
+            let file_name = entry
+                .file_name()
+                .ok_or_else(|| format!("Cannot get file name of {:?}", entry))?;
+            let dest = dir.join(file_name);
             fs::rename(&entry, &dest)
                 .map_err(|e| format!("Failed to move {:?} to {:?}: {}", entry, dest, e))?;
         }

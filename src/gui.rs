@@ -15,7 +15,6 @@ pub enum ProgressMessage {
     Downloading,
     DownloadProgress(DownloadProgress),
     Extracting,
-    Installing,
     Done(String),
     OfflineMode(String),
     Error(String),
@@ -88,7 +87,7 @@ impl LauncherApp {
                         total: p.total,
                     };
                 }
-                ProgressMessage::Extracting | ProgressMessage::Installing => {
+                ProgressMessage::Extracting => {
                     self.state = GuiState::Extracting;
                 }
                 ProgressMessage::Done(version) => {
@@ -98,7 +97,7 @@ impl LauncherApp {
                     } else {
                         self.config.installed_version = Some(version.clone());
                         self.config.installed_path = Some(instance::get_instance_dir());
-                        self.config.last_checked = Some(chrono_now());
+                        self.config.last_checked = Some(now_iso8601());
                         let _ = self.config.save();
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -138,7 +137,7 @@ impl eframe::App for LauncherApp {
                     } else {
                         self.config.installed_version = Some(version);
                         self.config.installed_path = Some(instance::get_instance_dir());
-                        self.config.last_checked = Some(chrono_now());
+                        self.config.last_checked = Some(now_iso8601());
                         let _ = self.config.save();
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -207,6 +206,7 @@ impl eframe::App for LauncherApp {
                         ui.label(msg);
                         ui.add_space(20.0);
                         if ui.button("Retry").clicked() {
+                            self.cancel_flag.store(true, Ordering::Relaxed);
                             let (tx, rx) = mpsc::channel();
                             self.rx = rx;
                             self.cancel_flag = Arc::new(AtomicBool::new(false));
@@ -345,11 +345,62 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn chrono_now() -> String {
+fn now_iso8601() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    format!("{}", secs)
+    let (year, month, day, hour, min, sec) = unix_to_datetime(secs);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        year, month, day, hour, min, sec
+    )
+}
+
+fn unix_to_datetime(secs: u64) -> (u32, u32, u32, u32, u32, u32) {
+    let days = (secs / 86400) as u32;
+    let remainder = (secs % 86400) as u32;
+    let hour = remainder / 3600;
+    let min = (remainder % 3600) / 60;
+    let sec = remainder % 60;
+
+    let mut year = 1970u32;
+    let mut remaining_days = days;
+    loop {
+        let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+        let days_in_year = if is_leap { 366 } else { 365 };
+        if remaining_days < days_in_year {
+            break;
+        }
+        remaining_days -= days_in_year;
+        year += 1;
+    }
+
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let days_in_month = [
+        31,
+        if is_leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let mut month = 1u32;
+    for &dim in &days_in_month {
+        if remaining_days < dim {
+            break;
+        }
+        remaining_days -= dim;
+        month += 1;
+    }
+    let day = remaining_days + 1;
+
+    (year, month, day, hour, min, sec)
 }

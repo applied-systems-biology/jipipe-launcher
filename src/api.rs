@@ -1,6 +1,7 @@
 use crate::platform;
 use serde::Deserialize;
 
+#[allow(non_snake_case)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct ApiResponse {
     pub id: Option<String>,

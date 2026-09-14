@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
 
 pub fn extract(archive_path: &Path, dest: &Path) -> Result<(), String> {

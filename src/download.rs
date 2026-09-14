@@ -59,6 +59,8 @@ pub fn download_file(
         on_progress(downloaded, total);
     }
     let size = downloaded;
+    file.flush()
+        .map_err(|e| format!("Failed to flush file: {}", e))?;
     Ok(DownloadResult {
         path: dest.to_path_buf(),
         size,
