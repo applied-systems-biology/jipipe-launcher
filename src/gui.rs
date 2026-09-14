@@ -1,10 +1,9 @@
-use crate::api::{self, DownloadInfo, SnapshotInfo};
+use crate::api;
 use crate::config::Config;
 use crate::download::{self, DownloadProgress};
 use crate::instance;
 use crate::launcher;
 use crate::platform::LaunchMode;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -43,7 +42,7 @@ pub struct LauncherApp {
     state: GuiState,
     rx: Receiver<ProgressMessage>,
     cancel_flag: Arc<AtomicBool>,
-    worker_started: bool,
+    launch_after: Option<std::time::Instant>,
 }
 
 impl LauncherApp {
@@ -51,7 +50,7 @@ impl LauncherApp {
         let (tx, rx) = mpsc::channel();
         let cancel_flag = Arc::new(AtomicBool::new(false));
 
-        spawn_worker(tx, config.clone(), mode, cancel_flag.clone());
+        spawn_worker(tx, config.clone(), cancel_flag.clone());
 
         Self {
             config,
@@ -59,7 +58,7 @@ impl LauncherApp {
             state: GuiState::Checking,
             rx,
             cancel_flag,
-            worker_started: true,
+            launch_after: None,
         }
     }
 
@@ -71,6 +70,11 @@ impl LauncherApp {
                 }
                 ProgressMessage::UpToDate(version) => {
                     self.state = GuiState::UpToDate(version.clone());
+                    self.launch_after = Some(
+                        std::time::Instant::now()
+                            + std::time::Duration::from_millis(1500),
+                    );
+                    ctx.request_repaint_after(std::time::Duration::from_millis(1500));
                 }
                 ProgressMessage::Downloading => {
                     self.state = GuiState::Downloading {
@@ -122,6 +126,25 @@ impl LauncherApp {
 impl eframe::App for LauncherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_messages(ctx);
+
+        if let Some(deadline) = self.launch_after {
+            if std::time::Instant::now() >= deadline {
+                self.launch_after = None;
+                if let GuiState::UpToDate(version) = &self.state {
+                    let version = version.clone();
+                    self.state = GuiState::Launching(version.clone());
+                    if let Err(e) = launcher::launch(self.mode) {
+                        self.state = GuiState::Error(format!("Failed to launch: {}", e));
+                    } else {
+                        self.config.installed_version = Some(version);
+                        self.config.installed_path = Some(instance::get_instance_dir());
+                        self.config.last_checked = Some(chrono_now());
+                        let _ = self.config.save();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+        }
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.vertical_centered(|ui| {
@@ -190,7 +213,6 @@ impl eframe::App for LauncherApp {
                             spawn_worker(
                                 tx,
                                 self.config.clone(),
-                                self.mode,
                                 self.cancel_flag.clone(),
                             );
                             self.state = GuiState::Checking;
@@ -220,7 +242,6 @@ impl eframe::App for LauncherApp {
 fn spawn_worker(
     tx: Sender<ProgressMessage>,
     config: Config,
-    mode: LaunchMode,
     cancel_flag: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
@@ -235,8 +256,7 @@ fn spawn_worker(
                     .unwrap_or(true);
 
                 if !needs_update && instance::is_instance_installed() {
-                    let _ = tx.send(ProgressMessage::UpToDate(snapshot.version.clone()));
-                    let _ = tx.send(ProgressMessage::Done(snapshot.version));
+                    let _ = tx.send(ProgressMessage::UpToDate(snapshot.version));
                     return;
                 }
 
@@ -310,7 +330,6 @@ fn spawn_worker(
             }
         }
 
-        let _ = mode;
     });
 }
 
