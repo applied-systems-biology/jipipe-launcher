@@ -1,0 +1,116 @@
+stages:
+  - build
+  - package
+
+variables:
+  CARGO_HOME: $CI_PROJECT_DIR/.cargo
+
+build:linux:
+  stage: build
+  image: rust:1.93-slim
+  before_script:
+    - apt-get update && apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+  script:
+    - cargo build --release
+    - cp target/release/jipipe-launcher jipipe-launcher-linux-x64
+  artifacts:
+    paths:
+      - jipipe-launcher-linux-x64
+    expire_in: 1 week
+  cache:
+    paths:
+      - .cargo/
+      - target/
+
+build:windows:
+  stage: build
+  tags:
+    - windows
+  before_script:
+    - rustup default stable
+  script:
+    - cargo build --release
+    - copy target\release\jipipe-launcher.exe jipipe-launcher-win64.exe
+  artifacts:
+    paths:
+      - jipipe-launcher-win64.exe
+    expire_in: 1 week
+  cache:
+    paths:
+      - .cargo/
+      - target/
+
+build:macos:
+  stage: build
+  tags:
+    - macos
+  before_script:
+    - rustup default stable
+  script:
+    - cargo build --release
+    - cp target/release/jipipe-launcher jipipe-launcher-macos
+  artifacts:
+    paths:
+      - jipipe-launcher-macos
+    expire_in: 1 week
+  cache:
+    paths:
+      - .cargo/
+      - target/
+
+package:linux:
+  stage: package
+  image: ubuntu:22.04
+  needs:
+    - build:linux
+  before_script:
+    - apt-get update && apt-get install -y wget fuse libfuse2
+  script:
+    - chmod +x jipipe-launcher-linux-x64
+    - tar -czf jipipe-launcher-linux-x64.tar.gz jipipe-launcher-linux-x64
+    - bash packaging/build-appimage.sh
+  artifacts:
+    paths:
+      - jipipe-launcher-linux-x64.tar.gz
+      - jipipe-launcher-linux-x64.AppImage
+    expire_in: 1 week
+  only:
+    - tags
+    - master
+
+package:windows:
+  stage: package
+  tags:
+    - windows
+  needs:
+    - build:windows
+  before_script:
+    - choco install nsis -y
+  script:
+    - powershell Compress-Archive -Path jipipe-launcher-win64.exe -DestinationPath jipipe-launcher-win64.zip
+    - makensis packaging\nsis\jipipe-launcher.nsi
+  artifacts:
+    paths:
+      - jipipe-launcher-win64.zip
+      - jipipe-launcher-win64-installer.exe
+    expire_in: 1 week
+  only:
+    - tags
+    - master
+
+package:macos:
+  stage: package
+  tags:
+    - macos
+  needs:
+    - build:macos
+  script:
+    - chmod +x jipipe-launcher-macos
+    - bash packaging/build-macos-app.sh
+  artifacts:
+    paths:
+      - jipipe-launcher-macos.zip
+    expire_in: 1 week
+  only:
+    - tags
+    - master
