@@ -14,6 +14,10 @@ chmod +x "$APPDIR/AppRun"
 
 cp packaging/appimage/jipipe-launcher.desktop "$APPDIR/jipipe-launcher.desktop"
 
+mkdir -p "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+cp packaging/appimage/jipipe-launcher.png "$APPDIR/usr/share/icons/hicolor/256x256/apps/jipipe-launcher.png"
+cp packaging/appimage/jipipe-launcher.png "$APPDIR/jipipe-launcher.png"
+
 # Download appimagetool if not present
 if [ ! -f appimagetool ]; then
     echo "Downloading appimagetool ..."

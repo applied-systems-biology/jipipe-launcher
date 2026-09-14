@@ -1,6 +1,7 @@
 [Desktop Entry]
 Name=JIPipe Launcher
 Exec=jipipe-launcher
+Icon=jipipe-launcher
 Type=Application
 Categories=Science;
 Comment=Launcher for JIPipe snapshots
