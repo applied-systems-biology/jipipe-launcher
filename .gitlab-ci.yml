@@ -26,8 +26,6 @@ build:windows:
   stage: build
   tags:
     - windows
-  before_script:
-    - rustup default stable
   script:
     - cargo build --release
     - copy target\release\jipipe-launcher.exe jipipe-launcher-win64.exe
@@ -44,8 +42,6 @@ build:macos:
   stage: build
   tags:
     - macos
-  before_script:
-    - rustup default stable
   script:
     - cargo build --release
     - cp target/release/jipipe-launcher jipipe-launcher-macos
@@ -84,8 +80,6 @@ package:windows:
     - windows
   needs:
     - build:windows
-  before_script:
-    - choco install nsis -y
   script:
     - powershell Compress-Archive -Path jipipe-launcher-win64.exe -DestinationPath jipipe-launcher-win64.zip
     - makensis packaging\nsis\jipipe-launcher.nsi
