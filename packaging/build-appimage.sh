@@ -16,10 +16,16 @@ cp packaging/appimage/jipipe-launcher.desktop "$APPDIR/jipipe-launcher.desktop"
 
 # Download appimagetool if not present
 if [ ! -f appimagetool ]; then
-    wget -q -O appimagetool "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64"
+    echo "Downloading appimagetool ..."
+    curl -L -o appimagetool "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64"
     chmod +x appimagetool
 fi
 
-ARCH=x86_64 ./appimagetool "$APPDIR" jipipe-launcher-linux-x64.AppImage
+# In Docker containers /dev/fuse is often unavailable.
+# Extract-and-run mode avoids needing FUSE.
+export APPIMAGE_EXTRACT_AND_RUN=1
+export ARCH=x86_64
+
+./appimagetool "$APPDIR" jipipe-launcher-linux-x64.AppImage
 
 rm -rf "$APPDIR"

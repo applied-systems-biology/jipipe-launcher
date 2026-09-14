@@ -62,7 +62,7 @@ package:linux:
   needs:
     - build:linux
   before_script:
-    - apt-get update && apt-get install -y wget fuse libfuse2
+    - apt-get update && apt-get install -y curl fuse libfuse2
   script:
     - chmod +x jipipe-launcher-linux-x64
     - tar -czf jipipe-launcher-linux-x64.tar.gz jipipe-launcher-linux-x64
