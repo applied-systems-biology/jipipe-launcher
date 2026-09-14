@@ -3,3 +3,12 @@
 *.swo
 .idea/
 .vscode/
+.cargo/
+jipipe-launcher-linux-x64
+jipipe-launcher-win64.exe
+jipipe-launcher-macos
+*.AppImage
+*.AppDir
+appimagetool
+JIPipe Launcher.app/
+packaging/*.exe
