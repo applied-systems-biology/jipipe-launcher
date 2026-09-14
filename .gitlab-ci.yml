@@ -84,7 +84,9 @@ package:windows:
     - build:windows
   script:
     - powershell Compress-Archive -Path jipipe-launcher-win64.exe -DestinationPath jipipe-launcher-win64.zip
+    - copy jipipe-launcher-win64.exe packaging\nsis\jipipe-launcher-win64.exe
     - makensis packaging\nsis\jipipe-launcher.nsi
+    - move packaging\nsis\jipipe-launcher-win64-installer.exe jipipe-launcher-win64-installer.exe
   artifacts:
     paths:
       - jipipe-launcher-win64.zip
