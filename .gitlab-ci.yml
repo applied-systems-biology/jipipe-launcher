@@ -160,20 +160,22 @@ publish:windows:
     - package:windows
   script:
     - |
-      if [ -z "$PACKAGE_UPLOAD_TOKEN" ]; then
-        echo "PACKAGE_UPLOAD_TOKEN is not set."
-        echo "Create a masked CI/CD variable containing a GitLab project access token with api scope."
+      if (-not $env:PACKAGE_UPLOAD_TOKEN) {
+        Write-Host "PACKAGE_UPLOAD_TOKEN is not set."
+        Write-Host "Create a masked CI/CD variable containing a GitLab project access token with api scope."
         exit 1
-      fi
-    - $VERSION = if ($CI_COMMIT_TAG) { $CI_COMMIT_TAG } else { "snapshot$env:CI_PIPELINE_IID" }
+      }
+    - |
+      if ($env:CI_COMMIT_TAG) {
+        $VERSION = $env:CI_COMMIT_TAG
+      } else {
+        $VERSION = "snapshot$env:CI_PIPELINE_IID"
+      }
     - |
       foreach ($f in @("jipipe-launcher-win64.zip", "jipipe-launcher-win64-installer.exe")) {
         Write-Host "Uploading $f ..."
-        curl --header "PRIVATE-TOKEN: $env:PACKAGE_UPLOAD_TOKEN" `
-             --upload-file "$f" `
-             --retry 3 --retry-delay 5 --retry-all-errors `
-             "$env:CI_API_V4_URL/projects/$env:CI_PROJECT_ID/packages/generic/$env:PACKAGE_NAME/$VERSION/$f" `
-             --fail-with-body
+        $url = "$env:CI_API_V4_URL/projects/$env:CI_PROJECT_ID/packages/generic/$env:PACKAGE_NAME/$VERSION/$f"
+        curl.exe --header "PRIVATE-TOKEN: $env:PACKAGE_UPLOAD_TOKEN" --upload-file "$f" --retry 3 --retry-delay 5 --retry-all-errors $url --fail-with-body
       }
   artifacts:
     paths:

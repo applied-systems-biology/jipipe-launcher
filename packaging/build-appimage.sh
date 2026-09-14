@@ -17,7 +17,7 @@ cp packaging/appimage/jipipe-launcher.desktop "$APPDIR/jipipe-launcher.desktop"
 # Download appimagetool if not present
 if [ ! -f appimagetool ]; then
     echo "Downloading appimagetool ..."
-    curl -L -o appimagetool "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64"
+    curl -L --fail -o appimagetool "https://github.com/AppImage/AppImageKit/releases/download/13/appimagetool-x86_64.AppImage"
     chmod +x appimagetool
 fi
 
