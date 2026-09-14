@@ -54,8 +54,48 @@ The launcher stores its configuration at:
 
 ## CI/CD
 
-GitLab CI builds platform-specific packages:
+GitLab CI builds platform-specific packages and publishes them to the GitLab
+generic package registry.
 
-- **Linux:** tar.gz + AppImage
-- **Windows:** zip + NSIS installer
-- **macOS:** app zip
+### Pipeline stages
+
+1. **build** — `cargo build --release` on Linux (Docker), Windows, and macOS runners
+2. **package** — Create platform archives (tar.gz, zip, AppImage, NSIS installer, macOS app bundle)
+3. **publish** — Upload all packages to the GitLab generic package registry
+
+Build jobs run on every push. Package and publish jobs run only on `master` and tags.
+
+### Published packages
+
+Packages are published under the package name `jipipe-launcher` in the GitLab
+generic package registry. The version is `snapshot{IID}` for master pushes, or
+the tag name for tag pushes.
+
+| Platform | Files |
+|----------|-------|
+| Linux | `jipipe-launcher-linux-x64.tar.gz`, `jipipe-launcher-linux-x64.AppImage` |
+| Windows | `jipipe-launcher-win64.zip`, `jipipe-launcher-win64-installer.exe` |
+| macOS | `jipipe-launcher-macos.zip` |
+
+### Required CI/CD variables
+
+| Variable | Scope | Description |
+|----------|-------|-------------|
+| `PACKAGE_UPLOAD_TOKEN` | Masked CI/CD variable | GitLab project access token with `api` scope. Used to authenticate package registry uploads via the `PRIVATE-TOKEN` header. Create one under **Settings > Access Tokens** in the GitLab project, then add it under **Settings > CI/CD > Variables** as a masked variable. |
+
+### Runner prerequisites
+
+All tools must be pre-installed on the runners (no `before_script` installation):
+
+**Linux (Docker):**
+- Rust 1.93+ (`rust:1.93-slim` image)
+- `libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev` (GUI deps)
+
+**Windows:**
+- Rust toolchain (`cargo` on PATH)
+- Visual Studio Build Tools + Windows SDK
+- NSIS (`makensis` on PATH)
+
+**macOS:**
+- Rust toolchain (`cargo` on PATH)
+- Xcode Command Line Tools
