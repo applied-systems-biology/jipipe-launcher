@@ -1,3 +1,7 @@
+// Build the Windows binary as a GUI application so no console window
+// is spawned when the launcher starts.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod platform;
 mod config;
 mod api;
