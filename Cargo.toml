@@ -9,6 +9,9 @@ description = "Launcher application for JIPipe"
 name = "jipipe-launcher"
 path = "src/main.rs"
 
+[build-dependencies]
+winres = "0.1"
+
 [dependencies]
 eframe = "0.31"
 egui = "0.31"
