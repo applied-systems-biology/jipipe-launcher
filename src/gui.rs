@@ -12,9 +12,9 @@ use std::sync::Arc;
 pub enum ProgressMessage {
     CheckingForUpdates,
     UpToDate(String),
-    Downloading,
+    Downloading(String),
     DownloadProgress(DownloadProgress),
-    Extracting,
+    Extracting(String),
     Done(String),
     OfflineMode(String),
     Error(String),
@@ -25,10 +25,12 @@ pub enum ProgressMessage {
 enum GuiState {
     Checking,
     Downloading {
+        version: String,
         downloaded: u64,
         total: u64,
+        speed_bps: f64,
     },
-    Extracting,
+    Extracting(String),
     Launching(String),
     OfflineMode(String),
     Error(String),
@@ -75,20 +77,33 @@ impl LauncherApp {
                     );
                     ctx.request_repaint_after(std::time::Duration::from_millis(1500));
                 }
-                ProgressMessage::Downloading => {
+                ProgressMessage::Downloading(version) => {
                     self.state = GuiState::Downloading {
+                        version: version.clone(),
                         downloaded: 0,
                         total: 0,
+                        speed_bps: 0.0,
                     };
                 }
                 ProgressMessage::DownloadProgress(p) => {
-                    self.state = GuiState::Downloading {
-                        downloaded: p.downloaded,
-                        total: p.total,
-                    };
+                    if let GuiState::Downloading { version, .. } = &self.state {
+                        self.state = GuiState::Downloading {
+                            version: version.clone(),
+                            downloaded: p.downloaded,
+                            total: p.total,
+                            speed_bps: p.speed_bps,
+                        };
+                    } else {
+                        self.state = GuiState::Downloading {
+                            version: String::new(),
+                            downloaded: p.downloaded,
+                            total: p.total,
+                            speed_bps: p.speed_bps,
+                        };
+                    }
                 }
-                ProgressMessage::Extracting => {
-                    self.state = GuiState::Extracting;
+                ProgressMessage::Extracting(version) => {
+                    self.state = GuiState::Extracting(version.clone());
                 }
                 ProgressMessage::Done(version) => {
                     self.state = GuiState::Launching(version.clone());
@@ -158,28 +173,54 @@ impl eframe::App for LauncherApp {
                         ui.add_space(10.0);
                         ui.spinner();
                     }
-                    GuiState::Downloading { downloaded, total } => {
-                        ui.label("Downloading JIPipe snapshot");
+                    GuiState::Downloading {
+                        version,
+                        downloaded,
+                        total,
+                        speed_bps,
+                    } => {
+                        ui.label(format!("Downloading JIPipe {}", version));
                         ui.add_space(10.0);
                         if *total > 0 {
-                            let frac = *downloaded as f32 / *total as f32;
-                            ui.add(egui::ProgressBar::new(frac));
+                            let frac =
+                                (*downloaded as f32 / *total as f32).clamp(0.0, 1.0);
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .text(format!("{:.1}%", frac * 100.0)),
+                            );
                             ui.label(format!(
-                                "{} / {}",
+                                "{} of {}",
                                 format_bytes(*downloaded),
                                 format_bytes(*total)
                             ));
+                            if *speed_bps >= 1.0 {
+                                let remaining =
+                                    (*total as f64 - *downloaded as f64).max(0.0);
+                                let eta_secs = remaining / *speed_bps;
+                                ui.label(format!(
+                                    "{}  ·  {} remaining",
+                                    format_speed(*speed_bps),
+                                    format_duration(eta_secs)
+                                ));
+                            }
                         } else {
-                            ui.add(egui::ProgressBar::new(0.0));
-                            ui.label(format_bytes(*downloaded));
+                            // Unknown total: animate so the bar visibly moves.
+                            ui.add(
+                                egui::ProgressBar::new(0.5)
+                                    .animate(true)
+                                    .text(format_bytes(*downloaded)),
+                            );
+                            if *speed_bps >= 1.0 {
+                                ui.label(format_speed(*speed_bps));
+                            }
                         }
                         ui.add_space(10.0);
                         if ui.button("Cancel").clicked() {
                             self.cancel_flag.store(true, Ordering::Relaxed);
                         }
                     }
-                    GuiState::Extracting => {
-                        ui.label("Installing...");
+                    GuiState::Extracting(version) => {
+                        ui.label(format!("Installing JIPipe {}...", version));
                         ui.add_space(10.0);
                         ui.add(egui::ProgressBar::new(0.5).animate(true));
                     }
@@ -270,7 +311,7 @@ fn spawn_worker(
                     }
                 };
 
-                let _ = tx.send(ProgressMessage::Downloading);
+                let _ = tx.send(ProgressMessage::Downloading(snapshot.version.clone()));
                 let archive_path = std::env::temp_dir().join(format!(
                     "jipipe-snapshot-{}.{}",
                     snapshot.version.replace(' ', "-"),
@@ -280,15 +321,16 @@ fn spawn_worker(
                 match download::download_with_mirror(
                     &download_info,
                     &archive_path,
-                    |downloaded, total| {
+                    |downloaded, total, speed_bps| {
                         let _ = tx.send(ProgressMessage::DownloadProgress(
-                            DownloadProgress { downloaded, total },
+                            DownloadProgress { downloaded, total, speed_bps },
                         ));
                     },
                     &cancel_flag,
                 ) {
                     Ok(_result) => {
-                        let _ = tx.send(ProgressMessage::Extracting);
+                        let _ =
+                            tx.send(ProgressMessage::Extracting(snapshot.version.clone()));
                         match instance::install_instance(&archive_path) {
                             Ok(_path) => {
                                 let _ = std::fs::remove_file(&archive_path);
@@ -345,6 +387,34 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Format a byte rate, e.g. `12 MB/s` or `850 KB/s`.
+fn format_speed(bytes_per_sec: f64) -> String {
+    if bytes_per_sec < 1024.0 {
+        format!("{:.0} B/s", bytes_per_sec)
+    } else if bytes_per_sec < 1024.0 * 1024.0 {
+        format!("{:.0} KB/s", bytes_per_sec / 1024.0)
+    } else if bytes_per_sec < 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.1} MB/s", bytes_per_sec / (1024.0 * 1024.0))
+    } else {
+        format!("{:.1} GB/s", bytes_per_sec / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+/// Format a duration in seconds, e.g. `25s`, `2m 05s`, or `1h 30m`.
+fn format_duration(secs: f64) -> String {
+    if !secs.is_finite() || secs < 0.0 {
+        return "--".to_string();
+    }
+    let secs = secs as u64;
+    if secs < 60 {
+        format!("{}s", secs)
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
 fn now_iso8601() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let secs = SystemTime::now()
@@ -356,6 +426,46 @@ fn now_iso8601() -> String {
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
         year, month, day, hour, min, sec
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_duration_seconds() {
+        assert_eq!(format_duration(0.4), "0s");
+        assert_eq!(format_duration(45.9), "45s");
+        assert_eq!(format_duration(59.9), "59s");
+    }
+
+    #[test]
+    fn test_format_duration_minutes() {
+        assert_eq!(format_duration(60.0), "1m 00s");
+        assert_eq!(format_duration(95.6), "1m 35s");
+        assert_eq!(format_duration(3599.0), "59m 59s");
+    }
+
+    #[test]
+    fn test_format_duration_hours() {
+        assert_eq!(format_duration(3600.0), "1h 00m");
+        assert_eq!(format_duration(7325.0), "2h 02m");
+    }
+
+    #[test]
+    fn test_format_duration_invalid() {
+        assert_eq!(format_duration(f64::NAN), "--");
+        assert_eq!(format_duration(f64::INFINITY), "--");
+        assert_eq!(format_duration(-5.0), "--");
+    }
+
+    #[test]
+    fn test_format_speed() {
+        assert_eq!(format_speed(900.0), "900 B/s");
+        assert_eq!(format_speed(50_000.0), "49 KB/s");
+        assert_eq!(format_speed(12.0 * 1024.0 * 1024.0), "12.0 MB/s");
+        assert_eq!(format_speed(2.5 * 1024.0 * 1024.0 * 1024.0), "2.5 GB/s");
+    }
 }
 
 fn unix_to_datetime(secs: u64) -> (u32, u32, u32, u32, u32, u32) {
