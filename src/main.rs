@@ -2,14 +2,14 @@
 // is spawned when the launcher starts.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-mod platform;
-mod config;
 mod api;
-mod download;
 mod archive;
+mod config;
+mod download;
+mod gui;
 mod instance;
 mod launcher;
-mod gui;
+mod platform;
 
 use platform::LaunchMode;
 use std::env;
@@ -32,7 +32,13 @@ fn main() {
     let _ = eframe::run_native(
         "JIPipe Launcher",
         options,
-        Box::new(move |_cc| Ok(Box::new(gui::LauncherApp::new(config, mode)))),
+        Box::new(move |cc| {
+            Ok(Box::new(gui::LauncherApp::new(
+                config,
+                mode,
+                cc.egui_ctx.clone(),
+            )))
+        }),
     );
 }
 

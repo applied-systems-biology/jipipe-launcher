@@ -47,11 +47,11 @@ pub struct LauncherApp {
 }
 
 impl LauncherApp {
-    pub fn new(config: Config, mode: LaunchMode) -> Self {
+    pub fn new(config: Config, mode: LaunchMode, ctx: egui::Context) -> Self {
         let (tx, rx) = mpsc::channel();
         let cancel_flag = Arc::new(AtomicBool::new(false));
 
-        spawn_worker(tx, config.clone(), cancel_flag.clone());
+        spawn_worker(tx, ctx, config.clone(), cancel_flag.clone());
 
         Self {
             config,
@@ -71,10 +71,8 @@ impl LauncherApp {
                 }
                 ProgressMessage::UpToDate(version) => {
                     self.state = GuiState::UpToDate(version.clone());
-                    self.launch_after = Some(
-                        std::time::Instant::now()
-                            + std::time::Duration::from_millis(1500),
-                    );
+                    self.launch_after =
+                        Some(std::time::Instant::now() + std::time::Duration::from_millis(1500));
                     ctx.request_repaint_after(std::time::Duration::from_millis(1500));
                 }
                 ProgressMessage::Downloading(version) => {
@@ -182,11 +180,9 @@ impl eframe::App for LauncherApp {
                         ui.label(format!("Downloading JIPipe {}", version));
                         ui.add_space(10.0);
                         if *total > 0 {
-                            let frac =
-                                (*downloaded as f32 / *total as f32).clamp(0.0, 1.0);
+                            let frac = (*downloaded as f32 / *total as f32).clamp(0.0, 1.0);
                             ui.add(
-                                egui::ProgressBar::new(frac)
-                                    .text(format!("{:.1}%", frac * 100.0)),
+                                egui::ProgressBar::new(frac).text(format!("{:.1}%", frac * 100.0)),
                             );
                             ui.label(format!(
                                 "{} of {}",
@@ -194,8 +190,7 @@ impl eframe::App for LauncherApp {
                                 format_bytes(*total)
                             ));
                             if *speed_bps >= 1.0 {
-                                let remaining =
-                                    (*total as f64 - *downloaded as f64).max(0.0);
+                                let remaining = (*total as f64 - *downloaded as f64).max(0.0);
                                 let eta_secs = remaining / *speed_bps;
                                 ui.label(format!(
                                     "{}  ·  {} remaining",
@@ -253,6 +248,7 @@ impl eframe::App for LauncherApp {
                             self.cancel_flag = Arc::new(AtomicBool::new(false));
                             spawn_worker(
                                 tx,
+                                ctx.clone(),
                                 self.config.clone(),
                                 self.cancel_flag.clone(),
                             );
@@ -280,13 +276,24 @@ impl eframe::App for LauncherApp {
     }
 }
 
+/// Send a progress message to the UI thread and wake it up.
+///
+/// egui's event loop sleeps when there is no user input; messages sent
+/// from this worker thread are only processed on the next repaint, so
+/// every send must be accompanied by [`egui::Context::request_repaint`].
+fn send_progress(tx: &Sender<ProgressMessage>, ctx: &egui::Context, msg: ProgressMessage) {
+    let _ = tx.send(msg);
+    ctx.request_repaint();
+}
+
 fn spawn_worker(
     tx: Sender<ProgressMessage>,
+    ctx: egui::Context,
     config: Config,
     cancel_flag: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
-        let _ = tx.send(ProgressMessage::CheckingForUpdates);
+        send_progress(&tx, &ctx, ProgressMessage::CheckingForUpdates);
 
         match api::fetch_latest_snapshot(&config.api_base_url) {
             Ok(snapshot) => {
@@ -297,62 +304,85 @@ fn spawn_worker(
                     .unwrap_or(true);
 
                 if !needs_update && instance::is_instance_installed() {
-                    let _ = tx.send(ProgressMessage::UpToDate(snapshot.version));
+                    send_progress(&tx, &ctx, ProgressMessage::UpToDate(snapshot.version));
                     return;
                 }
 
                 let download_info = match api::select_platform_download(&snapshot.downloads) {
                     Some(d) => d.clone(),
                     None => {
-                        let _ = tx.send(ProgressMessage::Error(
-                            "No compatible download found for your platform".to_string(),
-                        ));
+                        send_progress(
+                            &tx,
+                            &ctx,
+                            ProgressMessage::Error(
+                                "No compatible download found for your platform".to_string(),
+                            ),
+                        );
                         return;
                     }
                 };
 
-                let _ = tx.send(ProgressMessage::Downloading(snapshot.version.clone()));
+                send_progress(
+                    &tx,
+                    &ctx,
+                    ProgressMessage::Downloading(snapshot.version.clone()),
+                );
                 let archive_path = std::env::temp_dir().join(format!(
                     "jipipe-snapshot-{}.{}",
                     snapshot.version.replace(' ', "-"),
-                    if cfg!(target_os = "linux") { "tar.gz" } else { "zip" }
+                    if cfg!(target_os = "linux") {
+                        "tar.gz"
+                    } else {
+                        "zip"
+                    }
                 ));
 
                 match download::download_with_mirror(
                     &download_info,
                     &archive_path,
                     |downloaded, total, speed_bps| {
-                        let _ = tx.send(ProgressMessage::DownloadProgress(
-                            DownloadProgress { downloaded, total, speed_bps },
-                        ));
+                        send_progress(
+                            &tx,
+                            &ctx,
+                            ProgressMessage::DownloadProgress(DownloadProgress {
+                                downloaded,
+                                total,
+                                speed_bps,
+                            }),
+                        );
                     },
                     &cancel_flag,
                 ) {
                     Ok(_result) => {
-                        let _ =
-                            tx.send(ProgressMessage::Extracting(snapshot.version.clone()));
+                        send_progress(
+                            &tx,
+                            &ctx,
+                            ProgressMessage::Extracting(snapshot.version.clone()),
+                        );
                         match instance::install_instance(&archive_path) {
                             Ok(_path) => {
                                 let _ = std::fs::remove_file(&archive_path);
-                                let _ = tx.send(ProgressMessage::Done(snapshot.version));
+                                send_progress(&tx, &ctx, ProgressMessage::Done(snapshot.version));
                             }
                             Err(e) => {
                                 let _ = std::fs::remove_file(&archive_path);
-                                let _ = tx.send(ProgressMessage::Error(format!(
-                                    "Installation failed: {}",
-                                    e
-                                )));
+                                send_progress(
+                                    &tx,
+                                    &ctx,
+                                    ProgressMessage::Error(format!("Installation failed: {}", e)),
+                                );
                             }
                         }
                     }
                     Err(e) => {
                         if cancel_flag.load(Ordering::Relaxed) {
-                            let _ = tx.send(ProgressMessage::Cancelled);
+                            send_progress(&tx, &ctx, ProgressMessage::Cancelled);
                         } else {
-                            let _ = tx.send(ProgressMessage::Error(format!(
-                                "Download failed: {}",
-                                e
-                            )));
+                            send_progress(
+                                &tx,
+                                &ctx,
+                                ProgressMessage::Error(format!("Download failed: {}", e)),
+                            );
                         }
                     }
                 }
@@ -362,16 +392,19 @@ fn spawn_worker(
                     let version = config
                         .installed_version
                         .unwrap_or_else(|| "unknown".to_string());
-                    let _ = tx.send(ProgressMessage::OfflineMode(version));
+                    send_progress(&tx, &ctx, ProgressMessage::OfflineMode(version));
                 } else {
-                    let _ = tx.send(ProgressMessage::Error(format!(
-                        "Cannot connect to server ({}). No JIPipe snapshot is installed.\n\nPlease check your internet connection and try again.",
-                        api_err
-                    )));
+                    send_progress(
+                        &tx,
+                        &ctx,
+                        ProgressMessage::Error(format!(
+                            "Cannot connect to server ({}). No JIPipe snapshot is installed.\n\nPlease check your internet connection and try again.",
+                            api_err
+                        )),
+                    );
                 }
             }
         }
-
     });
 }
 
@@ -465,6 +498,113 @@ mod tests {
         assert_eq!(format_speed(50_000.0), "49 KB/s");
         assert_eq!(format_speed(12.0 * 1024.0 * 1024.0), "12.0 MB/s");
         assert_eq!(format_speed(2.5 * 1024.0 * 1024.0 * 1024.0), "2.5 GB/s");
+    }
+
+    /// Count how often a context would wake a sleeping event loop.
+    ///
+    /// `egui::Context::request_repaint` is the documented way to wake the
+    /// UI thread from a worker thread; without it, messages sent on a
+    /// channel are only picked up on the next input event.
+    fn repaint_wakeups(ctx: &egui::Context) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        use std::sync::atomic::AtomicUsize;
+        let counter = std::sync::Arc::new(AtomicUsize::new(0));
+        let c = counter.clone();
+        ctx.set_request_repaint_callback(move |_info| {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        counter
+    }
+
+    #[test]
+    fn test_send_progress_wakes_up_event_loop() {
+        // Regression test for the frozen-download UI: the worker thread
+        // must wake the UI thread for every message it sends, otherwise
+        // the progress bar only updates when the user moves the mouse.
+        let ctx = egui::Context::default();
+        let wakeups = repaint_wakeups(&ctx);
+
+        let (tx, rx) = mpsc::channel();
+        send_progress(&tx, &ctx, ProgressMessage::CheckingForUpdates);
+        assert!(rx.try_recv().is_ok(), "message must still be delivered");
+
+        // The wake callback must have fired at least once: without the
+        // request_repaint call the event loop stays asleep and the UI is
+        // frozen until the next input event.
+        let n = wakeups.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            n >= 1,
+            "sending a message must wake the event loop (wakeups: {})",
+            n
+        );
+    }
+
+    #[test]
+    fn test_send_progress_wakes_up_once_per_message() {
+        // Multiple messages (e.g. the ~10 Hz download progress reports)
+        // must each re-wake the loop. egui latches pending repaint
+        // requests, so the guarantee only holds across passes: model the
+        // event loop by running one egui pass per message, like eframe
+        // does for every wake-up.
+        let ctx = egui::Context::default();
+        let wakeups = repaint_wakeups(&ctx);
+
+        let (tx, _rx) = mpsc::channel();
+        for i in 0..5 {
+            send_progress(
+                &tx.clone(),
+                &ctx,
+                ProgressMessage::DownloadProgress(DownloadProgress {
+                    downloaded: i,
+                    total: 10,
+                    speed_bps: 1.0,
+                }),
+            );
+            // The pass the wake-up caused; resets the repaint latch.
+            ctx.run(egui::RawInput::default(), |_ctx| {});
+        }
+
+        let n = wakeups.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            n >= 5,
+            "each message must wake the event loop again after a pass (wakeups: {} of 5)",
+            n
+        );
+    }
+
+    #[test]
+    fn test_send_progress_delivers_message_first_then_wakes() {
+        // Order check: the message is on the channel before the repaint
+        // is requested, so the woken-up pass is guaranteed to observe it.
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let observed: std::sync::Arc<std::sync::Mutex<Vec<u64>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let obs = observed.clone();
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        ctx.set_request_repaint_callback(move |_info| {
+            // When the wake callback fires, the message must already be
+            // receivable (it was sent before request_repaint).
+            if let Ok(msg) = rx.lock().unwrap().try_recv() {
+                if let ProgressMessage::DownloadProgress(p) = msg {
+                    obs.lock().unwrap().push(p.downloaded);
+                }
+            }
+        });
+        send_progress(
+            &tx,
+            &ctx,
+            ProgressMessage::DownloadProgress(DownloadProgress {
+                downloaded: 42,
+                total: 100,
+                speed_bps: 1.0,
+            }),
+        );
+        let seen = observed.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![42],
+            "message must be on the channel before the repaint request"
+        );
     }
 }
 
