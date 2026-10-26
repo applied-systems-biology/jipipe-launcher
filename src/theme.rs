@@ -1,0 +1,335 @@
+//! JIPipe theming for the launcher.
+//!
+//! The palette mirrors the built-in "Modern" theme of JIPipe itself
+//! (`JIPipeDesktopModernThemeStyle` in the jipipe project):
+//!
+//! - Light = the built-in defaults of that class (the "JIPipe Light" style).
+//! - Dark  = the shipped `JIPipe Dark.json` style resource.
+//!
+//! Font sizes and button corner radius follow the same JIPipe style values.
+//! The launcher follows the OS theme and re-applies it whenever the system
+//! theme changes.
+
+use egui::{Color32, FontId, TextStyle, Visuals};
+
+/// Brightness of the active JIPipe style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Brightness {
+    Light,
+    Dark,
+}
+
+/// Colors of one JIPipe style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Palette {
+    pub window_background: Color32,
+    pub panel_background: Color32,
+    pub button_background: Color32,
+    pub button_disabled_background: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub border: Color32,
+    pub danger: Color32,
+    pub hyperlink: Color32,
+    pub extreme_bg: Color32,
+    pub progress_fill: Color32,
+}
+
+/// The built-in "JIPipe Light" palette: defaults of
+/// `JIPipeDesktopModernThemeStyle` in the jipipe project.
+pub const LIGHT: Palette = Palette {
+    window_background: Color32::from_rgb(0xEB, 0xEC, 0xF0),
+    panel_background: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    button_background: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    button_disabled_background: Color32::from_rgb(0xF7, 0xF8, 0xFA),
+    text: Color32::from_rgb(0x00, 0x00, 0x00),
+    muted: Color32::from_rgb(0x6C, 0x70, 0x7E),
+    border: Color32::from_rgb(0xDE, 0xDE, 0xE2),
+    danger: Color32::from_rgb(0xE5, 0x57, 0x65),
+    hyperlink: Color32::from_rgb(0x67, 0xA5, 0xE0),
+    extreme_bg: Color32::from_rgb(0xDF, 0xE1, 0xE5),
+    progress_fill: Color32::from_rgb(0xA0, 0xBD, 0xF8),
+};
+
+/// The built-in "JIPipe Dark" palette: values of the shipped
+/// `JIPipe Dark.json` style resource.
+pub const DARK: Palette = Palette {
+    window_background: Color32::from_rgb(0x26, 0x28, 0x2B),
+    panel_background: Color32::from_rgb(0x19, 0x1A, 0x1C),
+    button_background: Color32::from_rgb(0x1A, 0x1B, 0x1D),
+    button_disabled_background: Color32::from_rgb(0x1D, 0x1E, 0x20),
+    text: Color32::from_rgb(0xCE, 0xD0, 0xD6),
+    muted: Color32::from_rgb(0x77, 0x78, 0x7B),
+    border: Color32::from_rgb(0x43, 0x45, 0x4A),
+    danger: Color32::from_rgb(0xE5, 0x57, 0x65),
+    hyperlink: Color32::from_rgb(0x34, 0x59, 0xA3),
+    extreme_bg: Color32::from_rgb(0x39, 0x3B, 0x40),
+    progress_fill: Color32::from_rgb(0xA0, 0xBD, 0xF8),
+};
+
+/// Corner radius of buttons/fields in JIPipe's Modern theme (px).
+pub const BUTTON_CORNER_RADIUS: u8 = 5;
+/// JIPipe style `font-size-normal`, used for body and button text.
+pub const FONT_NORMAL: f32 = 12.0;
+/// JIPipe style `font-size-small`.
+pub const FONT_SMALL: f32 = 11.0;
+/// JIPipe style `font-size-huge`, used for headings.
+pub const FONT_HUGE: f32 = 16.0;
+
+/// Pick the brightness from an egui theme (e.g. `Context::system_theme()`).
+/// Defaults to light when the theme is unknown.
+pub fn brightness_of(theme: Option<egui::Theme>) -> Brightness {
+    match theme {
+        Some(egui::Theme::Dark) => Brightness::Dark,
+        _ => Brightness::Light,
+    }
+}
+
+impl Brightness {
+    pub fn palette(self) -> Palette {
+        match self {
+            Brightness::Light => LIGHT,
+            Brightness::Dark => DARK,
+        }
+    }
+
+    /// egui visuals for this brightness, mapped from the JIPipe palette.
+    ///
+    /// Fields are mutated in place (the base `Visuals::light()`/`dark()`
+    /// already fills in sensible defaults for everything we don't touch).
+    pub fn visuals(self) -> Visuals {
+        let p = self.palette();
+        let mut v = if self == Brightness::Dark {
+            Visuals::dark()
+        } else {
+            Visuals::light()
+        };
+
+        v.window_fill = p.window_background;
+        v.panel_fill = p.panel_background;
+        v.hyperlink_color = p.hyperlink;
+        // JIPipe text foreground, applied to all text.
+        v.override_text_color = Some(p.text);
+        // Progress-bar track + text-edit background.
+        v.extreme_bg_color = p.extreme_bg;
+        // Semantic error color (used by e.g. error text).
+        v.error_fg_color = p.danger;
+        // The launcher has no text selection; its only `selection`-colored
+        // widget is the progress bar, which JIPipe paints with the primary
+        // color. So the periwinkle fill goes here.
+        v.selection.bg_fill = p.progress_fill;
+
+        // JIPipe buttons are flat: solid fill with a 1px `border-color` stroke
+        // and a 5px corner radius, in every interactive state.
+        let button_stroke = egui::Stroke::new(1.0_f32, p.border);
+        let button_rounding = egui::CornerRadius::same(BUTTON_CORNER_RADIUS);
+        for widget in [
+            &mut v.widgets.inactive,
+            &mut v.widgets.hovered,
+            &mut v.widgets.active,
+            &mut v.widgets.open,
+        ] {
+            widget.bg_fill = p.button_background;
+            widget.bg_stroke = button_stroke;
+            widget.corner_radius = button_rounding;
+        }
+        v.widgets.inactive.weak_bg_fill = p.panel_background;
+        v.widgets.noninteractive.bg_fill = p.panel_background;
+
+        v
+    }
+}
+
+/// egui font sizes matching the JIPipe style (identical in both styles).
+pub fn text_styles() -> std::collections::BTreeMap<TextStyle, FontId> {
+    use std::collections::BTreeMap;
+    BTreeMap::from([
+        (TextStyle::Body, FontId::proportional(FONT_NORMAL)),
+        (TextStyle::Button, FontId::proportional(FONT_NORMAL)),
+        (TextStyle::Small, FontId::proportional(FONT_SMALL)),
+        (TextStyle::Heading, FontId::proportional(FONT_HUGE)),
+        (TextStyle::Monospace, FontId::monospace(FONT_NORMAL)),
+    ])
+}
+
+/// Apply the given brightness to the context: visuals + text styles.
+/// Idempotent, so it can be re-run whenever the system theme changes.
+pub fn apply(ctx: &egui::Context, brightness: Brightness) {
+    ctx.set_visuals(brightness.visuals());
+    ctx.style_mut(|style| {
+        style.text_styles = text_styles();
+    });
+}
+
+/// Decode the bundled launcher brand logo (512x512 PNG) to unmultiplied RGBA
+/// bytes plus its dimensions.
+fn decode_logo() -> Result<(Vec<u8>, u32, u32), image::ImageError> {
+    let rgba =
+        image::load_from_memory(include_bytes!("../packaging/appimage/jipipe-launcher.png"))?
+            .to_rgba8();
+    let (w, h) = (rgba.width(), rgba.height());
+    Ok((rgba.into_raw(), w, h))
+}
+
+/// The logo as an in-memory image for display inside the app (e.g. the
+/// header above the title).
+pub fn load_logo() -> Result<egui::ColorImage, image::ImageError> {
+    let (rgba, w, h) = decode_logo()?;
+    Ok(egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba))
+}
+
+/// The logo as `egui::IconData` (unmultiplied RGBA bytes + size) for the
+/// native window icon.
+pub fn window_icon() -> Option<egui::IconData> {
+    match decode_logo() {
+        Ok((rgba, width, height)) => Some(egui::IconData { rgba, width, height }),
+        Err(e) => {
+            eprintln!("Failed to decode window icon: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx(a: f32, b: f32) -> bool {
+        (a - b).abs() < f32::EPSILON
+    }
+
+    fn size_of(map: &std::collections::BTreeMap<TextStyle, FontId>, style: TextStyle) -> f32 {
+        map.get(&style).expect("text style present").size
+    }
+
+    #[test]
+    fn light_palette_matches_jipipe_light_defaults() {
+        assert_eq!(LIGHT.window_background, Color32::from_rgb(0xEB, 0xEC, 0xF0));
+        assert_eq!(LIGHT.panel_background, Color32::from_rgb(0xFF, 0xFF, 0xFF));
+        assert_eq!(LIGHT.button_background, Color32::from_rgb(0xFF, 0xFF, 0xFF));
+        assert_eq!(
+            LIGHT.button_disabled_background,
+            Color32::from_rgb(0xF7, 0xF8, 0xFA)
+        );
+        assert_eq!(LIGHT.text, Color32::BLACK);
+        assert_eq!(LIGHT.muted, Color32::from_rgb(0x6C, 0x70, 0x7E));
+        assert_eq!(LIGHT.border, Color32::from_rgb(0xDE, 0xDE, 0xE2));
+        assert_eq!(LIGHT.danger, Color32::from_rgb(0xE5, 0x57, 0x65));
+        assert_eq!(LIGHT.hyperlink, Color32::from_rgb(0x67, 0xA5, 0xE0));
+        assert_eq!(LIGHT.extreme_bg, Color32::from_rgb(0xDF, 0xE1, 0xE5));
+        assert_eq!(LIGHT.progress_fill, Color32::from_rgb(0xA0, 0xBD, 0xF8));
+    }
+
+    #[test]
+    fn dark_palette_matches_shipped_jipipe_dark_json() {
+        assert_eq!(DARK.window_background, Color32::from_rgb(0x26, 0x28, 0x2B));
+        assert_eq!(DARK.panel_background, Color32::from_rgb(0x19, 0x1A, 0x1C));
+        assert_eq!(DARK.button_background, Color32::from_rgb(0x1A, 0x1B, 0x1D));
+        assert_eq!(DARK.button_disabled_background, Color32::from_rgb(0x1D, 0x1E, 0x20));
+        assert_eq!(DARK.text, Color32::from_rgb(0xCE, 0xD0, 0xD6));
+        assert_eq!(DARK.muted, Color32::from_rgb(0x77, 0x78, 0x7B));
+        assert_eq!(DARK.border, Color32::from_rgb(0x43, 0x45, 0x4A));
+        assert_eq!(DARK.danger, Color32::from_rgb(0xE5, 0x57, 0x65));
+        assert_eq!(DARK.hyperlink, Color32::from_rgb(0x34, 0x59, 0xA3));
+        assert_eq!(DARK.extreme_bg, Color32::from_rgb(0x39, 0x3B, 0x40));
+        assert_eq!(DARK.progress_fill, Color32::from_rgb(0xA0, 0xBD, 0xF8));
+    }
+
+    #[test]
+    fn brightness_of_maps_egui_theme() {
+        assert_eq!(brightness_of(None), Brightness::Light);
+        assert_eq!(brightness_of(Some(egui::Theme::Light)), Brightness::Light);
+        assert_eq!(brightness_of(Some(egui::Theme::Dark)), Brightness::Dark);
+        assert_eq!(Brightness::Light.palette(), LIGHT);
+        assert_eq!(Brightness::Dark.palette(), DARK);
+    }
+
+    #[test]
+    fn light_visuals_carry_jipipe_light_colors() {
+        let v = Brightness::Light.visuals();
+        assert_eq!(v.window_fill, LIGHT.window_background);
+        assert_eq!(v.panel_fill, LIGHT.panel_background);
+        assert_eq!(v.hyperlink_color, LIGHT.hyperlink);
+        assert_eq!(v.override_text_color, Some(LIGHT.text));
+        assert_eq!(v.widgets.inactive.bg_fill, LIGHT.button_background);
+        assert_eq!(v.widgets.inactive.weak_bg_fill, LIGHT.panel_background);
+        assert_eq!(v.widgets.inactive.bg_stroke.color, LIGHT.border);
+        assert_eq!(
+            v.widgets.inactive.corner_radius,
+            egui::CornerRadius::same(BUTTON_CORNER_RADIUS)
+        );
+        assert_eq!(v.widgets.hovered.bg_stroke.color, LIGHT.border);
+        assert_eq!(v.selection.bg_fill, LIGHT.progress_fill);
+        assert_eq!(v.error_fg_color, LIGHT.danger);
+        assert_eq!(v.extreme_bg_color, LIGHT.extreme_bg);
+    }
+
+    #[test]
+    fn dark_visuals_carry_jipipe_dark_colors() {
+        let v = Brightness::Dark.visuals();
+        assert_eq!(v.window_fill, DARK.window_background);
+        assert_eq!(v.panel_fill, DARK.panel_background);
+        assert_eq!(v.hyperlink_color, DARK.hyperlink);
+        assert_eq!(v.override_text_color, Some(DARK.text));
+        assert_eq!(v.widgets.inactive.bg_fill, DARK.button_background);
+        assert_eq!(v.widgets.inactive.weak_bg_fill, DARK.panel_background);
+        assert_eq!(v.widgets.inactive.bg_stroke.color, DARK.border);
+        assert_eq!(
+            v.widgets.inactive.corner_radius,
+            egui::CornerRadius::same(BUTTON_CORNER_RADIUS)
+        );
+        assert_eq!(v.widgets.hovered.bg_stroke.color, DARK.border);
+        assert_eq!(v.selection.bg_fill, DARK.progress_fill);
+        assert_eq!(v.error_fg_color, DARK.danger);
+        assert_eq!(v.extreme_bg_color, DARK.extreme_bg);
+    }
+
+    #[test]
+    fn text_styles_use_jipipe_font_sizes() {
+        let styles = text_styles();
+        assert!(approx(size_of(&styles, TextStyle::Body), FONT_NORMAL));
+        assert!(approx(size_of(&styles, TextStyle::Button), FONT_NORMAL));
+        assert!(approx(size_of(&styles, TextStyle::Small), FONT_SMALL));
+        assert!(approx(size_of(&styles, TextStyle::Heading), FONT_HUGE));
+        // Monospace is a monospace family, distinct from the proportional body.
+        let mono = styles.get(&TextStyle::Monospace).expect("monospace present");
+        let body = styles.get(&TextStyle::Body).expect("body present");
+        assert_eq!(mono.family, egui::FontFamily::Monospace);
+        assert_eq!(body.family, egui::FontFamily::Proportional);
+    }
+
+    #[test]
+    fn apply_sets_visuals_and_text_styles_on_context() {
+        let ctx = egui::Context::default();
+        apply(&ctx, Brightness::Dark);
+        let style = ctx.style().clone();
+        assert_eq!(style.visuals.window_fill, DARK.window_background);
+        assert_eq!(style.visuals.hyperlink_color, DARK.hyperlink);
+        assert_eq!(style.visuals.override_text_color, Some(DARK.text));
+        assert_eq!(style.visuals.error_fg_color, DARK.danger);
+        assert!(approx(
+            size_of(&style.text_styles, TextStyle::Body),
+            FONT_NORMAL
+        ));
+        assert!(approx(
+            size_of(&style.text_styles, TextStyle::Heading),
+            FONT_HUGE
+        ));
+    }
+
+    #[test]
+    fn logo_decodes_to_512x512_rgba() {
+        let logo = load_logo().expect("logo PNG must decode");
+        assert_eq!(logo.width(), 512);
+        assert_eq!(logo.height(), 512);
+        assert_eq!(logo.pixels.len(), 512 * 512);
+    }
+
+    #[test]
+    fn window_icon_matches_logo_size() {
+        let icon = window_icon().expect("window icon must decode");
+        assert_eq!(icon.width, 512);
+        assert_eq!(icon.height, 512);
+        assert_eq!(icon.rgba.len(), 512 * 512 * 4);
+    }
+}

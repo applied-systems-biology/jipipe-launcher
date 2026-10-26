@@ -4,6 +4,8 @@ use crate::download::{self, DownloadProgress};
 use crate::instance;
 use crate::launcher;
 use crate::platform::LaunchMode;
+use crate::theme;
+use egui::{ColorImage, TextureHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -21,7 +23,7 @@ pub enum ProgressMessage {
     Cancelled,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum GuiState {
     Checking,
     Downloading {
@@ -37,6 +39,99 @@ enum GuiState {
     UpToDate(String),
 }
 
+/// Theme selection in mockup mode. `FollowSystem` mirrors what the app does
+/// in normal mode; the other two let you preview a specific JIPipe style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MockupTheme {
+    FollowSystem,
+    Light,
+    Dark,
+}
+
+/// Which launcher screen to show in mockup mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MockupState {
+    Checking,
+    Downloading,
+    Extracting,
+    Launching,
+    Offline,
+    UpToDate,
+    Error,
+}
+
+impl MockupState {
+    const ALL: [Self; 7] = [
+        Self::Checking,
+        Self::Downloading,
+        Self::Extracting,
+        Self::Launching,
+        Self::Offline,
+        Self::UpToDate,
+        Self::Error,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Checking => "Checking",
+            Self::Downloading => "Downloading",
+            Self::Extracting => "Extracting",
+            Self::Launching => "Launching",
+            Self::Offline => "Offline",
+            Self::UpToDate => "Up-to-date",
+            Self::Error => "Error",
+        }
+    }
+
+    /// Test-only: map a rendered [`GuiState`] back to its mockup selection
+    /// (used by the round-trip test and the test constructor).
+    #[cfg(test)]
+    fn from_state(state: &GuiState) -> Self {
+        match state {
+            GuiState::Checking => Self::Checking,
+            GuiState::Downloading { .. } => Self::Downloading,
+            GuiState::Extracting(_) => Self::Extracting,
+            GuiState::Launching(_) => Self::Launching,
+            GuiState::OfflineMode(_) => Self::Offline,
+            GuiState::Error(_) => Self::Error,
+            GuiState::UpToDate(_) => Self::UpToDate,
+        }
+    }
+
+    /// Build a representative [`GuiState`] for this screen, using a fixed,
+    /// realistic version/progress so the preview is deterministic.
+    fn to_state(self, version: &str) -> GuiState {
+        match self {
+            Self::Checking => GuiState::Checking,
+            Self::Downloading => GuiState::Downloading {
+                version: version.to_string(),
+                downloaded: 512 * 1024 * 1024,
+                total: 1024 * 1024 * 1024,
+                speed_bps: 15.0 * 1024.0 * 1024.0,
+            },
+            Self::Extracting => GuiState::Extracting(version.to_string()),
+            Self::Launching => GuiState::Launching(version.to_string()),
+            Self::Offline => GuiState::OfflineMode(version.to_string()),
+            Self::UpToDate => GuiState::UpToDate(version.to_string()),
+            Self::Error => GuiState::Error(
+                "Cannot connect to server (connection refused). No JIPipe snapshot is installed.\n\nPlease check your internet connection and try again."
+                    .to_string(),
+            ),
+        }
+    }
+}
+
+/// User intent reported by [`LauncherApp::draw_body`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UserIntent {
+    /// Nothing was clicked.
+    None,
+    /// "Retry" was clicked: restart the update-check worker.
+    Retry,
+    /// "Close" was clicked: close the window.
+    Close,
+}
+
 pub struct LauncherApp {
     config: Config,
     mode: LaunchMode,
@@ -44,14 +139,28 @@ pub struct LauncherApp {
     rx: Receiver<ProgressMessage>,
     cancel_flag: Arc<AtomicBool>,
     launch_after: Option<std::time::Instant>,
+    logo: Option<TextureHandle>,
+    /// Preview mode: no update-check worker, plus in-window controls to
+    /// switch states, themes and launch mode (for inspecting the UI without
+    /// triggering a real download).
+    mockup: bool,
+    mockup_theme: MockupTheme,
+    mockup_selected: MockupState,
+    mockup_version: String,
 }
 
 impl LauncherApp {
-    pub fn new(config: Config, mode: LaunchMode, ctx: egui::Context) -> Self {
+    pub fn new(config: Config, mode: LaunchMode, ctx: egui::Context, mockup: bool) -> Self {
         let (tx, rx) = mpsc::channel();
         let cancel_flag = Arc::new(AtomicBool::new(false));
 
-        spawn_worker(tx, ctx, config.clone(), cancel_flag.clone());
+        let logo = load_logo_texture(&ctx);
+
+        // In mockup mode we deliberately do NOT spawn the worker, so no
+        // network call happens and the UI stays on a chosen static state.
+        if !mockup {
+            spawn_worker(tx, ctx, config.clone(), cancel_flag.clone());
+        }
 
         Self {
             config,
@@ -60,6 +169,300 @@ impl LauncherApp {
             rx,
             cancel_flag,
             launch_after: None,
+            logo,
+            mockup,
+            mockup_theme: MockupTheme::FollowSystem,
+            mockup_selected: MockupState::Checking,
+            mockup_version: "6.0.0-snapshot42".to_string(),
+        }
+    }
+
+    /// Construct an app without spawning the update-check worker. Used by
+    /// tests to render each state in isolation (no network, no side effects).
+    #[cfg(test)]
+    fn new_for_testing(state: GuiState) -> Self {
+        Self {
+            config: Config::default(),
+            mode: LaunchMode::Jipipe,
+            state: state.clone(),
+            rx: mpsc::channel().1,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            launch_after: None,
+            logo: None,
+            mockup: false,
+            mockup_theme: MockupTheme::FollowSystem,
+            mockup_selected: MockupState::from_state(&state),
+            mockup_version: "6.0.0-snapshot42".to_string(),
+        }
+    }
+
+    /// Render the launcher's centered content into `ui` for the given state
+    /// and JIPipe brightness.
+    ///
+    /// Pure-ish: it only mutates `self` via the cancel flag (a lightweight
+    /// atomic) and returns the user intent for the caller to act on. Keeping
+    /// the retry/close side effects out of here lets tests (and mockup mode)
+    /// render any state headlessly.
+    fn draw_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &GuiState,
+        brightness: theme::Brightness,
+    ) -> UserIntent {
+        let palette = brightness.palette();
+
+        ui.vertical_centered(|ui| {
+            // Vertical budget is tight: the window is a fixed 480x320 and the
+            // Error state stacks a wrapping message plus two buttons. Spacing
+            // and the logo are kept compact so every state fits without
+            // clipping the footer.
+            ui.add_space(8.0);
+
+            if let Some(logo) = &self.logo {
+                ui.add_sized(
+                    egui::vec2(48.0, 48.0),
+                    egui::Image::from_texture(logo).max_size(egui::vec2(48.0, 48.0)),
+                );
+                ui.add_space(8.0);
+            }
+
+            ui.heading("JIPipe Launcher");
+            ui.add_space(14.0);
+
+            let intent = match state {
+                GuiState::Checking => {
+                    ui.label("Checking for latest snapshot...");
+                    ui.add_space(10.0);
+                    ui.spinner();
+                    UserIntent::None
+                }
+                GuiState::Downloading {
+                    version,
+                    downloaded,
+                    total,
+                    speed_bps,
+                } => {
+                    ui.label(format!("Downloading JIPipe {}", version));
+                    ui.add_space(10.0);
+                    if *total > 0 {
+                        let frac = (*downloaded as f32 / *total as f32).clamp(0.0, 1.0);
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .fill(palette.progress_fill)
+                                .text(format!("{:.1}%", frac * 100.0)),
+                        );
+                        ui.label(format!(
+                            "{} of {}",
+                            format_bytes(*downloaded),
+                            format_bytes(*total)
+                        ));
+                        if *speed_bps >= 1.0 {
+                            let remaining = (*total as f64 - *downloaded as f64).max(0.0);
+                            let eta_secs = remaining / *speed_bps;
+                            ui.label(format!(
+                                "{}  ·  {} remaining",
+                                format_speed(*speed_bps),
+                                format_duration(eta_secs)
+                            ));
+                        }
+                    } else {
+                        // Unknown total: animate so the bar visibly moves.
+                        ui.add(
+                            egui::ProgressBar::new(0.5)
+                                .animate(true)
+                                .fill(palette.progress_fill)
+                                .text(format_bytes(*downloaded)),
+                        );
+                        if *speed_bps >= 1.0 {
+                            ui.label(format_speed(*speed_bps));
+                        }
+                    }
+                    ui.add_space(10.0);
+                    if ui.button("Cancel").clicked() {
+                        self.cancel_flag.store(true, Ordering::Relaxed);
+                    }
+                    UserIntent::None
+                }
+                GuiState::Extracting(version) => {
+                    ui.label(format!("Installing JIPipe {}...", version));
+                    ui.add_space(10.0);
+                    ui.add(egui::ProgressBar::new(0.5).animate(true).fill(palette.progress_fill));
+                    UserIntent::None
+                }
+                GuiState::Launching(version) => {
+                    ui.label(format!("Launching JIPipe {}...", version));
+                    UserIntent::None
+                }
+                GuiState::OfflineMode(version) => {
+                    ui.label("Offline mode");
+                    ui.add_space(10.0);
+                    ui.label(format!("Launching installed version {}", version));
+                    UserIntent::None
+                }
+                GuiState::UpToDate(version) => {
+                    ui.label(format!("JIPipe {} is up to date.", version));
+                    ui.add_space(10.0);
+                    ui.label("Launching...");
+                    UserIntent::None
+                }
+                GuiState::Error(msg) => {
+                    ui.label(
+                        egui::RichText::new("Error")
+                            .color(palette.danger)
+                            .strong(),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(msg);
+                    ui.add_space(20.0);
+                    if ui.button("Retry").clicked() {
+                        UserIntent::Retry
+                    } else if ui.button("Close").clicked() {
+                        UserIntent::Close
+                    } else {
+                        UserIntent::None
+                    }
+                }
+            };
+
+            ui.add_space(20.0);
+
+            let mode_text = match self.mode {
+                LaunchMode::Jipipe => "Mode: JIPipe",
+                LaunchMode::Imagej => "Mode: ImageJ/Fiji",
+            };
+            ui.label(
+                egui::RichText::new(mode_text)
+                    .color(palette.muted)
+                    .small(),
+            );
+
+            intent
+        }).inner
+    }
+
+    /// Restart the update-check worker after a failed run.
+    fn retry(&mut self, ctx: &egui::Context) {
+        self.cancel_flag.store(true, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        self.rx = rx;
+        self.cancel_flag = Arc::new(AtomicBool::new(false));
+        spawn_worker(
+            tx,
+            ctx.clone(),
+            self.config.clone(),
+            self.cancel_flag.clone(),
+        );
+        self.state = GuiState::Checking;
+    }
+
+    /// The JIPipe brightness to render with, honoring the mockup theme
+    /// override (in normal mode the system theme always decides).
+    fn effective_brightness(&self, system_theme: Option<egui::Theme>) -> theme::Brightness {
+        if self.mockup {
+            return match self.mockup_theme {
+                MockupTheme::FollowSystem => theme::brightness_of(system_theme),
+                MockupTheme::Light => theme::Brightness::Light,
+                MockupTheme::Dark => theme::Brightness::Dark,
+            };
+        }
+        theme::brightness_of(system_theme)
+    }
+
+    /// Render the mockup control strip (state / theme / mode selectors +
+    /// close). Returns true when "Close" was clicked.
+    fn draw_mockup_controls(&mut self, ui: &mut egui::Ui, brightness: theme::Brightness) -> bool {
+        let palette = brightness.palette();
+        let mut close = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.set_min_width(ui.available_width());
+
+            ui.label(
+                egui::RichText::new("MOCKUP").small().strong().color(palette.muted),
+            );
+            ui.separator();
+
+            ui.label(egui::RichText::new("State").small().color(palette.muted));
+            for s in MockupState::ALL {
+                if ui
+                    .selectable_label(s == self.mockup_selected, s.label())
+                    .clicked()
+                {
+                    self.mockup_selected = s;
+                }
+            }
+            ui.separator();
+
+            ui.label(egui::RichText::new("Theme").small().color(palette.muted));
+            if ui
+                .selectable_label(self.mockup_theme == MockupTheme::FollowSystem, "System")
+                .clicked()
+            {
+                self.mockup_theme = MockupTheme::FollowSystem;
+            }
+            if ui
+                .selectable_label(self.mockup_theme == MockupTheme::Light, "Light")
+                .clicked()
+            {
+                self.mockup_theme = MockupTheme::Light;
+            }
+            if ui
+                .selectable_label(self.mockup_theme == MockupTheme::Dark, "Dark")
+                .clicked()
+            {
+                self.mockup_theme = MockupTheme::Dark;
+            }
+            ui.separator();
+
+            ui.label(egui::RichText::new("Mode").small().color(palette.muted));
+            let is_jipipe = matches!(self.mode, LaunchMode::Jipipe);
+            if ui.selectable_label(is_jipipe, "JIPipe").clicked() {
+                self.mode = LaunchMode::Jipipe;
+            }
+            if ui.selectable_label(!is_jipipe, "ImageJ").clicked() {
+                self.mode = LaunchMode::Imagej;
+            }
+
+            // Push the close button to the far right.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close = ui.small_button("Close").clicked();
+            });
+        });
+        close
+    }
+
+    /// Render the whole mockup window: control strip + the selected state.
+    /// Applies the effective theme so theme changes reflect immediately.
+    fn render_mockup(&mut self, ctx: &egui::Context) {
+        let brightness = self.effective_brightness(ctx.system_theme());
+        theme::apply(ctx, brightness);
+
+        // Escape also closes the preview window.
+        let escape = ctx.input(|input| {
+            input.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+        });
+
+        let close_requested = egui::TopBottomPanel::bottom("mockup_controls")
+            .exact_height(MOCKUP_STRIP_HEIGHT)
+            .show(ctx, |ui| self.draw_mockup_controls(ui, brightness))
+            .inner;
+
+        let shown = self.mockup_selected.to_state(&self.mockup_version);
+        let _ = egui::CentralPanel::default().show(ctx, |ui| {
+            self.draw_body(ui, &shown, brightness);
+        });
+
+        if close_requested || escape {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -137,6 +540,13 @@ impl LauncherApp {
 
 impl eframe::App for LauncherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.mockup {
+            // Preview mode: no worker, no launch — just render the selected
+            // state with the chosen theme and the control strip.
+            self.render_mockup(ctx);
+            return;
+        }
+
         self.poll_messages(ctx);
 
         if let Some(deadline) = self.launch_after {
@@ -158,122 +568,40 @@ impl eframe::App for LauncherApp {
             }
         }
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(40.0);
+        // Re-apply the JIPipe theme so the UI follows live system theme
+        // changes (egui-winit updates `system_theme` on an OS theme switch).
+        theme::apply(ctx, theme::brightness_of(ctx.system_theme()));
 
-                ui.heading("JIPipe Launcher");
-                ui.add_space(20.0);
+        let state = self.state.clone();
+        let brightness = theme::brightness_of(ctx.system_theme());
+        let intent = egui::CentralPanel::default()
+            .show(ctx, |ui| self.draw_body(ui, &state, brightness))
+            .inner;
 
-                match &self.state {
-                    GuiState::Checking => {
-                        ui.label("Checking for latest snapshot...");
-                        ui.add_space(10.0);
-                        ui.spinner();
-                    }
-                    GuiState::Downloading {
-                        version,
-                        downloaded,
-                        total,
-                        speed_bps,
-                    } => {
-                        ui.label(format!("Downloading JIPipe {}", version));
-                        ui.add_space(10.0);
-                        if *total > 0 {
-                            let frac = (*downloaded as f32 / *total as f32).clamp(0.0, 1.0);
-                            ui.add(
-                                egui::ProgressBar::new(frac).text(format!("{:.1}%", frac * 100.0)),
-                            );
-                            ui.label(format!(
-                                "{} of {}",
-                                format_bytes(*downloaded),
-                                format_bytes(*total)
-                            ));
-                            if *speed_bps >= 1.0 {
-                                let remaining = (*total as f64 - *downloaded as f64).max(0.0);
-                                let eta_secs = remaining / *speed_bps;
-                                ui.label(format!(
-                                    "{}  ·  {} remaining",
-                                    format_speed(*speed_bps),
-                                    format_duration(eta_secs)
-                                ));
-                            }
-                        } else {
-                            // Unknown total: animate so the bar visibly moves.
-                            ui.add(
-                                egui::ProgressBar::new(0.5)
-                                    .animate(true)
-                                    .text(format_bytes(*downloaded)),
-                            );
-                            if *speed_bps >= 1.0 {
-                                ui.label(format_speed(*speed_bps));
-                            }
-                        }
-                        ui.add_space(10.0);
-                        if ui.button("Cancel").clicked() {
-                            self.cancel_flag.store(true, Ordering::Relaxed);
-                        }
-                    }
-                    GuiState::Extracting(version) => {
-                        ui.label(format!("Installing JIPipe {}...", version));
-                        ui.add_space(10.0);
-                        ui.add(egui::ProgressBar::new(0.5).animate(true));
-                    }
-                    GuiState::Launching(version) => {
-                        ui.label(format!("Launching JIPipe {}...", version));
-                    }
-                    GuiState::OfflineMode(version) => {
-                        ui.label("Offline mode");
-                        ui.add_space(10.0);
-                        ui.label(format!("Launching installed version {}", version));
-                    }
-                    GuiState::UpToDate(version) => {
-                        ui.label(format!("JIPipe {} is up to date.", version));
-                        ui.add_space(10.0);
-                        ui.label("Launching...");
-                    }
-                    GuiState::Error(msg) => {
-                        ui.label(
-                            egui::RichText::new("Error")
-                                .color(egui::Color32::RED)
-                                .strong(),
-                        );
-                        ui.add_space(10.0);
-                        ui.label(msg);
-                        ui.add_space(20.0);
-                        if ui.button("Retry").clicked() {
-                            self.cancel_flag.store(true, Ordering::Relaxed);
-                            let (tx, rx) = mpsc::channel();
-                            self.rx = rx;
-                            self.cancel_flag = Arc::new(AtomicBool::new(false));
-                            spawn_worker(
-                                tx,
-                                ctx.clone(),
-                                self.config.clone(),
-                                self.cancel_flag.clone(),
-                            );
-                            self.state = GuiState::Checking;
-                        }
-                        if ui.button("Close").clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    }
-                }
-
-                ui.add_space(20.0);
-
-                let mode_text = match self.mode {
-                    LaunchMode::Jipipe => "Mode: JIPipe",
-                    LaunchMode::Imagej => "Mode: ImageJ/Fiji",
-                };
-                ui.label(
-                    egui::RichText::new(mode_text)
-                        .color(egui::Color32::GRAY)
-                        .small(),
-                );
-            });
-        });
+        match intent {
+            UserIntent::Retry => self.retry(ctx),
+            UserIntent::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            UserIntent::None => {}
+        }
     }
+}
+
+/// Window size used in mockup mode (taller than the normal 480x320 so the
+/// control strip fits).
+pub const MOCKUP_WINDOW_SIZE: [f32; 2] = [480.0, 380.0];
+/// Height of the mockup control strip.
+pub const MOCKUP_STRIP_HEIGHT: f32 = 44.0;
+
+/// Upload the JIPipe brand logo as a GPU texture for display in the header.
+/// Returns `None` if the bundled PNG cannot be decoded (the UI then simply
+/// omits the logo).
+fn load_logo_texture(ctx: &egui::Context) -> Option<TextureHandle> {
+    let logo: ColorImage = theme::load_logo().ok()?;
+    Some(ctx.load_texture(
+        "jipipe-logo",
+        logo,
+        egui::TextureOptions::LINEAR,
+    ))
 }
 
 /// Send a progress message to the UI thread and wake it up.
@@ -560,7 +888,7 @@ mod tests {
                 }),
             );
             // The pass the wake-up caused; resets the repaint latch.
-            ctx.run(egui::RawInput::default(), |_ctx| {});
+            let _ = ctx.run(egui::RawInput::default(), |_ctx| {});
         }
 
         let n = wakeups.load(std::sync::atomic::Ordering::SeqCst);
@@ -604,6 +932,323 @@ mod tests {
             seen,
             vec![42],
             "message must be on the channel before the repaint request"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Render tests: prove the UI actually paints with JIPipe colors, not
+    // egui's defaults. `draw_body` is exercised headlessly through
+    // `Context::run`, whose `FullOutput.shapes` carry the painted colors.
+    // ---------------------------------------------------------------------
+
+    fn render_shapes(state: GuiState, system_theme: egui::Theme) -> Vec<egui::epaint::ClippedShape> {
+        let ctx = egui::Context::default();
+        // `Context` keeps separate light/dark style buckets; pin the active
+        // bucket to the requested theme so `theme::apply` lands there (in the
+        // real app eframe already tracks the system theme this way).
+        ctx.set_theme(system_theme);
+        let brightness = theme::brightness_of(Some(system_theme));
+        theme::apply(&ctx, brightness);
+        let mut app = LauncherApp::new_for_testing(state.clone());
+        let shown = state.clone();
+        let mut input = egui::RawInput::default();
+        input.system_theme = Some(system_theme);
+        // Match the launcher's fixed window size so the centered widgets are
+        // within the visible area (mirrors the real 480x320 window).
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(480.0, 320.0),
+        ));
+        let full = ctx.run(input, |ctx| {
+            let _ = egui::CentralPanel::default().show(ctx, |ui| {
+                app.draw_body(ui, &shown, brightness)
+            });
+        });
+        full.shapes
+    }
+
+    /// Color of the first text section whose galley text contains `needle`.
+    fn text_section_color(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Color32> {
+        for cs in shapes {
+            if let egui::Shape::Text(t) = &cs.shape {
+                if t.galley.text().contains(needle) {
+                    return t.galley.job.sections.first().map(|s| s.format.color);
+                }
+            }
+        }
+        None
+    }
+
+    /// Font size of the first text section whose galley text is exactly `text`.
+    fn text_section_font_size(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<f32> {
+        for cs in shapes {
+            if let egui::Shape::Text(t) = &cs.shape {
+                if t.galley.text() == text {
+                    return t.galley.job.sections.first().map(|s| s.format.font_id.size);
+                }
+            }
+        }
+        None
+    }
+
+    fn rect_fills(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Color32> {
+        shapes
+            .iter()
+            .filter_map(|cs| {
+                if let egui::Shape::Rect(r) = &cs.shape {
+                    Some(r.fill)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn render_error_state_uses_jipipe_danger_and_muted() {
+        let shapes = render_shapes(
+            GuiState::Error("Something went wrong".to_string()),
+            egui::Theme::Light,
+        );
+        // The "Error" heading uses JIPipe's danger color, not egui's stock red.
+        assert_eq!(
+            text_section_color(&shapes, "Error"),
+            Some(theme::LIGHT.danger),
+            "the 'Error' heading must use the JIPipe danger color"
+        );
+        // The mode footer uses JIPipe's muted color, not egui's gray.
+        assert_eq!(
+            text_section_color(&shapes, "Mode: JIPipe"),
+            Some(theme::LIGHT.muted),
+            "the mode footer must use the JIPipe muted color"
+        );
+    }
+
+    #[test]
+    fn render_downloading_state_paints_progress_bar_with_primary() {
+        let shapes = render_shapes(
+            GuiState::Downloading {
+                version: "6.0.0-snapshot1".to_string(),
+                downloaded: 5,
+                total: 10,
+                speed_bps: 0.0,
+            },
+            egui::Theme::Light,
+        );
+        let fills = rect_fills(&shapes);
+        assert!(
+            fills.contains(&theme::LIGHT.progress_fill),
+            "the progress bar must be filled with the JIPipe primary color (painted fills: {fills:?})"
+        );
+        assert!(
+            fills.contains(&theme::LIGHT.extreme_bg),
+            "the progress bar track must use the JIPipe extreme bg color (painted fills: {fills:?})"
+        );
+    }
+
+    #[test]
+    fn render_follows_dark_system_theme() {
+        let shapes = render_shapes(
+            GuiState::Downloading {
+                version: "6.0.0-snapshot1".to_string(),
+                downloaded: 5,
+                total: 10,
+                speed_bps: 0.0,
+            },
+            egui::Theme::Dark,
+        );
+        let fills = rect_fills(&shapes);
+        // Same brand periwinkle fill in both styles…
+        assert!(fills.contains(&theme::DARK.progress_fill));
+        // …but the dark track color.
+        assert!(fills.contains(&theme::DARK.extreme_bg));
+        // And the muted footer switches to the dark muted color.
+        assert_eq!(
+            text_section_color(&shapes, "Mode: JIPipe"),
+            Some(theme::DARK.muted)
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Mockup mode tests: state mapping, deterministic preview data, theme
+    // selection, and a headless render of the control strip + body.
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn mockup_state_maps_round_trip() {
+        for s in MockupState::ALL {
+            let state = s.to_state("6.0.0-snapshot42");
+            assert_eq!(
+                MockupState::from_state(&state),
+                s,
+                "to_state/from_state must round-trip for {s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mockup_state_labels_are_unique() {
+        let mut labels: Vec<&str> = MockupState::ALL.iter().map(|s| s.label()).collect();
+        let total = labels.len();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), total, "each mockup state needs a distinct label");
+        assert_eq!(MockupState::ALL.len(), 7);
+    }
+
+    #[test]
+    fn mockup_download_state_is_a_deterministic_partial_progress() {
+        let d = MockupState::Downloading.to_state("6.0.0-snapshot42");
+        let GuiState::Downloading {
+            version,
+            downloaded,
+            total,
+            speed_bps,
+        } = d
+        else {
+            panic!("expected Downloading state");
+        };
+        assert_eq!(version, "6.0.0-snapshot42");
+        assert!(total > 0 && downloaded > 0 && downloaded < total, "partial progress");
+        assert!(speed_bps > 0.0, "a speed makes the ETA line render");
+    }
+
+    #[test]
+    fn mockup_error_state_uses_the_realistic_offline_message() {
+        let e = MockupState::Error.to_state("6.0.0-snapshot42");
+        let GuiState::Error(msg) = e else {
+            panic!("expected Error state");
+        };
+        assert!(msg.contains("internet connection"), "message: {msg}");
+    }
+
+    #[test]
+    fn mockup_theme_selection_overrides_system_theme() {
+        let mut app = LauncherApp::new_for_testing(GuiState::Checking);
+        app.mockup = true;
+
+        app.mockup_theme = MockupTheme::Light;
+        assert_eq!(
+            app.effective_brightness(Some(egui::Theme::Dark)),
+            theme::Brightness::Light,
+            "an explicit Light selection must override a dark system theme"
+        );
+
+        app.mockup_theme = MockupTheme::Dark;
+        assert_eq!(
+            app.effective_brightness(Some(egui::Theme::Light)),
+            theme::Brightness::Dark,
+            "an explicit Dark selection must override a light system theme"
+        );
+
+        app.mockup_theme = MockupTheme::FollowSystem;
+        assert_eq!(
+            app.effective_brightness(Some(egui::Theme::Dark)),
+            theme::Brightness::Dark
+        );
+        assert_eq!(
+            app.effective_brightness(None),
+            theme::Brightness::Light,
+            "unknown system theme defaults to light"
+        );
+
+        // Outside mockup mode the system theme always wins.
+        app.mockup = false;
+        assert_eq!(
+            app.effective_brightness(Some(egui::Theme::Dark)),
+            theme::Brightness::Dark
+        );
+    }
+
+    /// Render mockup mode (control strip + body) headlessly and return the
+    /// painted shapes. Exercises the same production `render_mockup` path
+    /// that `update` uses in mockup mode.
+    fn render_mockup_shapes(
+        state: MockupState,
+        theme_choice: MockupTheme,
+        system_theme: egui::Theme,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let ctx = egui::Context::default();
+        ctx.set_theme(system_theme);
+        let mut app = LauncherApp::new_for_testing(state.to_state("6.0.0-snapshot42"));
+        app.mockup = true;
+        app.mockup_selected = state;
+        app.mockup_theme = theme_choice;
+        theme::apply(&ctx, app.effective_brightness(Some(system_theme)));
+        let mut input = egui::RawInput::default();
+        input.system_theme = Some(system_theme);
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(MOCKUP_WINDOW_SIZE[0], MOCKUP_WINDOW_SIZE[1]),
+        ));
+        let full = ctx.run(input, |ctx| {
+            app.render_mockup(ctx);
+        });
+        full.shapes
+    }
+
+
+    #[test]
+    fn render_mockup_shows_control_strip_and_selected_state() {
+        let shapes = render_mockup_shapes(
+            MockupState::Downloading,
+            MockupTheme::Light,
+            egui::Theme::Light,
+        );
+        // All seven state labels are available in the control strip…
+        for s in MockupState::ALL {
+            assert!(
+                text_section_color(&shapes, s.label()).is_some(),
+                "control strip must offer the state '{}' (labels: {:?})",
+                s.label(),
+                all_text(&shapes)
+            );
+        }
+        // …and the selected state's body content is rendered.
+        assert!(text_section_color(&shapes, "Downloading JIPipe").is_some());
+        assert!(text_section_color(&shapes, "Cancel").is_some());
+    }
+
+    #[test]
+    fn render_mockup_dark_selection_paints_dark_palette() {
+        // System theme is light, but the mockup controls force Dark.
+        let shapes = render_mockup_shapes(
+            MockupState::Downloading,
+            MockupTheme::Dark,
+            egui::Theme::Light,
+        );
+        let fills = rect_fills(&shapes);
+        assert!(
+            fills.contains(&theme::DARK.extreme_bg),
+            "dark selection must paint the dark progress-bar track (fills: {fills:?})"
+        );
+        assert_eq!(
+            text_section_color(&shapes, "Mode: JIPipe"),
+            Some(theme::DARK.muted),
+            "footer must use the dark muted color"
+        );
+    }
+
+    fn all_text(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        shapes
+            .iter()
+            .filter_map(|cs| {
+                if let egui::Shape::Text(t) = &cs.shape {
+                    Some(t.galley.text().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn render_heading_uses_jipipe_huge_font_size() {
+        let shapes = render_shapes(GuiState::Checking, egui::Theme::Light);
+        assert_eq!(
+            text_section_font_size(&shapes, "JIPipe Launcher"),
+            Some(theme::FONT_HUGE),
+            "the heading must use JIPipe's huge (16pt) font size"
         );
     }
 }
