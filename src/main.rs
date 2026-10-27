@@ -10,6 +10,7 @@ mod gui;
 mod instance;
 mod launcher;
 mod platform;
+mod self_update;
 mod theme;
 
 use platform::LaunchMode;
