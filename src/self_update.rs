@@ -337,6 +337,23 @@ pub fn verify_sha256_file(path: &Path, expected_hex: &str) -> Result<(), String>
     }
 }
 
+/// Checks that a staged update still exists and is uncorrupted.
+///
+/// Pinned rule: when `staged_path` is a file, its SHA-256 must equal
+/// `pending.sha256`; when it is a directory (the macOS extract dir — no single
+/// file to hash), existence alone suffices. Either way, a missing path is an
+/// error. Used by `main`'s silent startup cleanup (Task 6).
+pub fn verify_staged(pending: &PendingLauncherUpdate) -> Result<(), String> {
+    let staged = &pending.staged_path;
+    if staged.is_file() {
+        verify_sha256_file(staged, &pending.sha256)
+    } else if staged.is_dir() {
+        Ok(())
+    } else {
+        Err(format!("staged path {:?} does not exist", staged))
+    }
+}
+
 /// Flattens a single top-level directory into its parent, mirroring the
 /// tar.gz handling in [`crate::instance::install_instance`] (factored inline
 /// rather than calling the instance swap).
@@ -1528,5 +1545,62 @@ mod tests {
         let err = relaunch(Path::new("/nonexistent/jipipe-launcher"), &[])
             .expect_err("relaunching a missing binary must fail");
         assert!(err.contains("Failed to relaunch"), "unexpected error: {}", err);
+    }
+
+    // --- Task 6: staged-artifact verification for startup cleanup ----------
+
+    #[test]
+    fn verify_staged_accepts_matching_file_and_missing_ok_for_dir() {
+        use sha2::Digest;
+
+        let dir = scratch("verify-staged");
+
+        // Temp file with known content: correct sha256 → Ok.
+        let file = dir.join("staged-binary");
+        fs::write(&file, b"jipipe-launcher-bytes").unwrap();
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(b"jipipe-launcher-bytes");
+        let good = format!("{:x}", hasher.finalize());
+
+        let pending = PendingLauncherUpdate {
+            version: "9.9.9".to_string(),
+            staged_path: file.clone(),
+            sha256: good.clone(),
+        };
+        assert!(
+            verify_staged(&pending).is_ok(),
+            "a staged file with the right digest must verify"
+        );
+
+        // Wrong sha256 → Err.
+        let corrupt = PendingLauncherUpdate {
+            sha256: "0".repeat(64),
+            ..pending.clone()
+        };
+        let err = verify_staged(&corrupt).unwrap_err();
+        assert!(!err.is_empty(), "a corrupt staged file must not verify");
+
+        // Staged file missing → Err.
+        let missing_file = PendingLauncherUpdate {
+            staged_path: dir.join("nope-binary"),
+            ..pending.clone()
+        };
+        assert!(verify_staged(&missing_file).is_err());
+
+        // The macOS extract dir (no single file to hash): exists → Ok.
+        let extract = dir.join("extract");
+        fs::create_dir_all(extract.join("JIPipe Launcher.app")).unwrap();
+        let dir_pending = PendingLauncherUpdate {
+            version: "9.9.9".to_string(),
+            staged_path: extract.clone(),
+            sha256: good, // the artifact's digest; irrelevant for a dir
+        };
+        assert!(verify_staged(&dir_pending).is_ok());
+
+        // Dir removed → Err.
+        fs::remove_dir_all(&extract).unwrap();
+        assert!(verify_staged(&dir_pending).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
