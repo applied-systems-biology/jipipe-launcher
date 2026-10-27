@@ -134,12 +134,12 @@ git commit -m "Parse launcherVersion and sha256Url from the snapshot index"
 
 Selection rules (pinned — implement exactly):
 1. `snapshot.launcher_version` None, or `!version_is_newer(CURRENT_VERSION, v)` → `NoUpdate`.
-2. Artifact chosen by **URL file-name suffix** (case-sensitive), first match in `snapshot.downloads`:
-   - `Windows` → `jipipe-launcher-win64.zip`
-   - `LinuxAppImage` → `jipipe-launcher-linux-x64.AppImage`
-   - `LinuxBinary` → `jipipe-launcher-linux-x64.tar.gz`
-   - `MacosBundle` → `jipipe-launcher-macos.zip`
-   No match → `NoUpdate`.
+2. Artifact chosen by **exact CMS `name` label** (case-sensitive), first match in `snapshot.downloads` — the CMS emits `…/-/package_files/<id>/download` URLs, so URL file-name suffixes never match (final-review C1):
+   - `Windows` → `Launcher (Windows .zip)`
+   - `LinuxAppImage` → `Launcher (Linux .AppImage)`
+   - `LinuxBinary` → `Launcher (Linux .tar.gz)`
+   - `MacosBundle` → `Launcher (macOS .zip)`
+   No match → `NoUpdate`. A cross-repo integration test feeds realistic CMS-shaped JSON (`/download` URLs + these labels) into `select_plan`.
 3. Chosen artifact's `sha256_url` is `None` → `Skip` (Review Focus #2).
 4. Target resolution:
    - `Windows` / `LinuxBinary` → `current_exe`
@@ -377,6 +377,7 @@ git commit -m "Add pending-launcher-update flag to Config"
 
 **Files:**
 - Modify: `src/self_update.rs`
+- Modify: `src/config.rs` (add `Config::load_from` / `Config::save_to` with explicit-path variants; `load()`/`save()` delegate to them — production behavior unchanged; needed so `with_pending_flag` tests never touch the real settings.json)
 
 **Interfaces:**
 - Consumes: `InstallForm`, `UpdatePlan`, `PendingLauncherUpdate` (Task 4), `resolve_target`-shared selection rules (Task 2).
@@ -385,17 +386,21 @@ git commit -m "Add pending-launcher-update flag to Config"
     - `Windows` / `LinuxBinary` / `LinuxAppImage` → `plan.target`
     - `MacosBundle` → `plan.target.join("Contents/MacOS/jipipe-launcher")`
   - `pub fn resolve_target(form: InstallForm, current_exe: &Path, appimage: Option<&Path>) -> Option<PathBuf>` — the target half of the selection rules (Task 2 rule 4), shared by `select_plan` and `run_child`.
-  - `pub fn run_child(staged: &Path, parent_pid: u32, relaunch_args: &[String]) -> !` — resolves `form = detect_form()` and the target via `resolve_target` (factored out of `select_plan`, see Interfaces), with `plan = UpdatePlan { version, target, artifact }` built minimally for the apply call (version comes from the pending flag's `version`; the artifact's URL fields are not used by `apply`). Calls `perform_update`; on `Ok(new_bin)`: spawn `Command::new(new_bin).args(relaunch_args)` with null stdio (detached, same as `launcher::launch`), then `std::process::exit(0)`. On `Err`: `eprintln!`, `std::process::exit(1)` — **no GUI is ever created in child mode** (a failed replace is repaired on the next normal launch: the restored pending flag is cleared and the update re-triggered by the version check).
+  - `pub fn relaunch(new_bin: &Path, args: &[String]) -> Result<(), String>` — detached spawn with null stdio (same pattern as `launcher::launch`), **no exit inside**; `run_child` calls it then `std::process::exit(0)`. Exists so the Ok-path relaunch is testable with a stub binary without ever spawning the real launcher.
+  - `pub fn run_child(staged: &Path, parent_pid: u32, relaunch_args: &[String]) -> !` — resolves `form = detect_form()` and the target via `resolve_target` (factored out of `select_plan`, see Interfaces), with `plan = UpdatePlan { version, target, artifact }` built minimally for the apply call (version comes from the pending flag's `version`; the artifact's URL fields are not used by `apply`). Calls `perform_update`; on `Ok(new_bin)`: `relaunch(&new_bin, relaunch_args)` then `std::process::exit(0)`. On `Err`: `eprintln!`, `std::process::exit(1)` — **no GUI is ever created in child mode** (a failed replace is repaired on the next normal launch: the restored pending flag is cleared and the update re-triggered by the version check).
+  - `fn with_pending_flag<R>(path: &Path, f: impl FnOnce(&mut Option<PendingLauncherUpdate>) -> Result<R, String>) -> Result<R, String>` — load config from `path`, hand the flag to `f`, always save back to `path`; `perform_update` uses it with `platform::config_path()`, tests with a temp file (never the real user config).
   - `fn wait_for_parent(pid: u32, timeout: Duration)` — Windows: `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)` + `GetExitCodeProcess` poll every 200 ms; Unix: `libc::kill(pid as i32, 0) == 0` poll. Never fails on timeout (proceed; a still-locked file makes `apply` fail via the normal error path).
 
 Apply per form (pinned):
 - `Windows`: `windows_sys::Win32::System::FileApis::MoveFileExW(staged, target, MOVEFILE_REPLACE_EXISTING)` — `Err` when non-zero. (The parent process is dead by then; if a *second* launcher instance holds the file, `MoveFileEx` fails → error path, Review Focus #4.)
 - `LinuxBinary` / `LinuxAppImage`: `fs::copy(staged, <target>.updatetmp)` → `set_permissions(0o755)` → `fs::rename(<target>.updatetmp, target)`. On any step's error: best-effort remove the tmp file, return `Err`.
-- `MacosBundle`: `fs::rename(plan.target, plan.target.parent().join(".jipipe-launcher-<version>.old"))` → `fs::rename(staged.join("JIPipe Launcher.app"), plan.target)` → best-effort `fs::remove_dir_all(.old)` → strip quarantine: `let _ = xattr::remove(plan.target, "com.apple.quarantine")` and `let _ = xattr::remove(&plan.target.join("Contents/MacOS/jipipe-launcher"), "com.apple.quarantine")` (errors ignored — the attribute may not exist). If either rename fails: best-effort rename `.old` back, `Err`.
+- `MacosBundle`: `fs::rename(plan.target, plan.target.parent().join(".JIPipe Launcher.app.old"))` (fixed name, NOT versioned — pre-clear of the stale `.old` only works with a deterministic name; a versioned name would accumulate orphans across failed updates; controller-ruled, supersedes the earlier `.jipipe-launcher-<version>.old` pin) → `fs::rename(staged.join("JIPipe Launcher.app"), plan.target)` → best-effort `fs::remove_dir_all(.old)` → strip quarantine: `let _ = xattr::remove(plan.target, "com.apple.quarantine")` and `let _ = xattr::remove(&plan.target.join("Contents/MacOS/jipipe-launcher"), "com.apple.quarantine")` (errors ignored — the attribute may not exist). If either rename fails: best-effort rename `.old` back, `Err`.
 
 - [ ] **Step 1: Write the failing tests**
 
-`apply` is `pub(crate)`-testable via `perform_update` with injected paths; use a **fake plan** whose target is a temp file (not the real binary):
+`apply` is `pub(crate)`-testable via `perform_update` with injected paths; use a **fake plan** whose target is a temp file (not the real binary).
+
+**Test hygiene (controller ruling — binding):** no test in this task may spawn the real launcher binary or a real JIPipe process (the repo previously had a test that launched real JIPipe — fixed in `9eecf81` — do not reintroduce that class of test). Factor the post-update relaunch out of `run_child` into `pub fn relaunch(new_bin: &Path, args: &[String]) -> Result<(), String>` (detached spawn, null stdio, **no exit inside**; `run_child` calls it then `std::process::exit(0)`). The Ok-path relaunch is tested with a stub binary (e.g. `/bin/true`), never the real one. The end-to-end `run_child` path is Task 10 E2E.
 
 ```rust
 fn temp_target() -> (tempfile-ish PathBuf target file, UpdatePlan pointing at it) { /* create file, plan {version: "9.9.9", target, artifact: minimal} */ }
@@ -411,11 +416,17 @@ fn perform_update_linux_applies_new_binary() {
 fn perform_update_restores_pending_flag_on_apply_failure() {
     // Review Focus #4: seed the real settings.json? NO — perform_update uses platform::config_path(). Instead: make apply fail deterministically:
     // target = a *directory* named like a file for LinuxBinary (fs::copy over a dir errors) → Err.
-    // For the flag-restore assertion, write a temp settings.json, and — to keep the test hermetic — factor the flag handling into
-    //   fn with_pending_flag<R>(f: impl FnOnce(&mut Option<PendingLauncherUpdate>) -> Result<R, String>) -> Result<R, String>
-    // (load config → run f taking the Option → save) so the test can drive it directly:
-    //   with_pending_flag(|flag| { *flag = Some(seeded); Err("boom") }) → flag restored to seeded, config on disk has it.
-    //   with_pending_flag(|flag| { let v = flag.take(); Ok(v) }) → cleared on disk.
+    // For the flag-restore assertion, the flag handling is factored into
+    //   fn with_pending_flag<R>(path: &Path, f: impl FnOnce(&mut Option<PendingLauncherUpdate>) -> Result<R, String>) -> Result<R, String>
+    // (load config FROM path → run f taking the Option → save TO path) so the
+    // test drives it against a temp settings file — NEVER the real
+    // platform::config_path(), which would pollute the user's settings.json.
+    // perform_update calls it with platform::config_path(). `Config` gains
+    //   pub fn load_from(path: &Path) -> Config   (load() delegates to it)
+    //   pub fn save_to(&self, path: &Path) -> std::io::Result<()>   (save() delegates)
+    // (production behavior identical). Test assertions:
+    //   with_pending_flag(temp, |flag| { *flag = Some(seeded); Err("boom") }) → flag restored to seeded, temp config on disk has it.
+    //   with_pending_flag(temp, |flag| { let v = flag.take(); Ok(v) }) → cleared on disk.
 }
 
 #[test]
@@ -814,3 +825,50 @@ No code. This task executes the spec's rollout order and proves the feature end-
 ## Rollout dependency summary
 
 Development order is mostly free within each repo (launcher: 1 → 2 → 3 → 5 → 6 → 7 is the dependency chain; 4 is independent; CMS: Task 9 standalone). **Ship** order is pinned by the spec: Task 9 (CMS) deployed → Task 8 (hashes) on master → first tag (`2.1.0`, Task 10). A launcher built from this branch running against the *old* CMS simply sees no `launcherVersion` and idles on the self-update path — safe to merge in any order, but only the pinned ship order activates the feature.
+
+## Fix wave (final whole-branch review, 2026-10-27) — supersedes the task text above where they conflict
+
+The final review (frontier model, whole branch, both repos) found two Critical cross-repo seams that per-task reviews structurally could not see (each repo's tests use a different, mutually incompatible URL shape). Rulings below are binding for the fix wave.
+
+### C1 — select by CMS `name` label, not URL suffix
+
+CMS launcher URLs are `…/-/package_files/<id>/download` (verified against the live API and the CMS's own tests). `url.ends_with(<file name>)` never matches → the feature is dormant forever. Select instead by the exact CMS `name` labels (stable, pinned by the CMS's `launcherName()`): `Windows → "Launcher (Windows .zip)"`, `LinuxAppImage → "Launcher (Linux .AppImage)"`, `LinuxBinary → "Launcher (Linux .tar.gz)"`, `MacosBundle → "Launcher (macOS .zip)"`. `DownloadInfo.name` is already parsed. **Add a cross-repo integration test**: realistic CMS-shaped JSON (`/download` URLs + those labels + `launcherVersion` + `sha256Url`) deserialized via `api` types, `select_plan` asserted per form — the single test that would have caught this.
+
+### C2 (+I2, +M2) — the child is the STAGED (new) binary, not `current_exe()`
+
+The original design spawned `self --self-update …` (a second instance of the same exe). On Windows the child's `MoveFileExW` over its own running image always fails (`ERROR_ACCESS_DENIED`) → perpetual re-download loop; on AppImage the child exec races the parent's FUSE unmount (I2); on macOS the parent-side staging dir orphaned (M2). **Redesign: the parent spawns the staged (new) binary as the child.**
+
+- `UpdatePlan` gains `form: InstallForm` (fixes M4 — `download_and_stage`/`run_child` stop re-calling `detect_form()`).
+- `perform_update` returns the **child binary path**: Windows/LinuxBinary → staged exe/binary (the file that gets moved/renamed into place); LinuxAppImage → the staged `.AppImage`; MacosBundle → `staged.extract/JIPipe Launcher.app/Contents/MacOS/jipipe-launcher`.
+- CLI: `--self-update --target <original-path> --staging <staging-root> --parent <pid> --relaunch <args…>` (no positional staged path anymore; the child's `current_exe` IS the staged binary). `run_child` takes `target` and `staging_root` from args — it must NOT re-derive the target from its own `current_exe` (that would be the staged path).
+- Windows: `MoveFileExW(child's current_exe → original target)` now works: the original exe is unlocked (parent dead, child runs from temp), and the child keeps running from the temp inode until relaunch. If a *second* launcher instance holds the original exe, it still fails → pending flag restore (Review Focus #4 unchanged).
+- Linux/AppImage: copy+rename staged → target (unchanged); child no longer races FUSE unmount.
+- macOS: bundle swap unchanged; the **child** removes the staging root after a successful apply (fixes M2).
+- Parent, before spawning the child (unix): `chmod 0755` the child binary; (macos, best-effort): strip `com.apple.quarantine` from the staged bundle + inner binary — removes one Gatekeeper prompt per update.
+- Tests: `perform_update` tests now pass explicit `target` (already do); add/adjust a test asserting the returned child path for each form; the relaunch stub test is unaffected.
+- `parse_self_update` (Task 6) updates to the new flag set.
+
+### I1 — CMS website-list regression window: ACCEPTED (ruled)
+
+New CMS with no tagged package → zero launcher entries on the website download page (old CMS listed the newest snapshot package). Spec-pinned ("no entries when untagged", user-approved design). Rollout step 1→3 window is hours; permanent state lists the last tagged launcher (more correct for the non-technical audience). Alternative (list newest, advertise version only when tagged) veto-able by the user at the approval gate.
+
+### I3 — staging root gains a pid suffix
+
+`jipipe-launcher-update-<version>-<pid>` (and the macOS `.jipipe-launcher-update-<version>-<pid>`) so two concurrent launcher windows don't wipe each other's in-progress staging.
+
+### M1 — spec failure-table correction
+
+The spec row "flag already cleared by the child before the replace" is inaccurate: the code clears+save after apply and restores on failure (self-healing verified). Spec text corrected.
+
+### M3 — CMS `listPackageFiles` headroom
+
+Launcher-package call bumps 10 → 50 (today exactly 5 artifacts + 5 sidecars = 10 = ceiling).
+
+### M5 — worker panic guard
+
+Wrap the self-update check block in `std::panic::catch_unwind(AssertUnwindSafe(…))`; on panic send `UpdateFailed("internal error")` and continue the JIPipe flow (protects spec requirement 5 against future bugs).
+
+### Deferred minor #6 — CMS log with throwable
+
+`log.warn("JIPipe launcher package lookup failed; continuing without launcher downloads", e)` (and the GitHub-fallback catch) — pass the throwable so future bugs show a stack trace instead of silently emptying the launcher index.
+

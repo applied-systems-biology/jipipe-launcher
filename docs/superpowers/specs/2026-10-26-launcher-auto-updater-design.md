@@ -155,15 +155,19 @@ fetch /api/snapshots/latest          (single call, shared with JIPipe check)
         │   UI: "Updating launcher to X…"            │
         │   download + verify sha256 + stage         │
         │        ▼                                    │
-        │   spawn child:  self --self-update <staged> │
-        │                   --parent <pid>            │
-        │                   --relaunch <orig args…>   │
         │   write pending flag to settings.json      │
+        │   spawn child: <staged new binary>         │
+        │     --self-update --target <original path> │
+        │     --staging <staging root>               │
+        │     --parent <pid> --relaunch <orig args>  │
         │   exit                                       │
         ▼                                              ▼
-child: wait for parent to die
-      → OS-specific replace (§ per-OS mechanism)
-      → spawn new launcher with original --mode
+child (runs as the NEW binary from its staged copy):
+      wait for parent to die
+      → OS-specific replace (child's image → original target)
+      → (macOS) remove the staging dir
+      → spawn new launcher (the now-in-place original path)
+        with original --mode
       → exit
         │
         ▼
@@ -172,15 +176,27 @@ new launcher runs the normal JIPipe check flow (as if freshly launched)
 
 ### Per-OS mechanism
 
-The staged file is the actual update artifact named by the index. One
-child-process design, three OS-specific apply steps:
+**The child process is the staged (new) binary, not a second instance of the
+old one.** (Final-review C2: spawning `current_exe()` made the child a second
+lock-holder of the very file it had to replace — `MoveFileEx` over one's own
+running image fails on Windows, and the AppImage child exec raced the parent's
+FUSE unmount.) The parent downloads + verifies + stages the update, writes the
+pending flag, then spawns the *staged* binary with
+`--self-update --target <original path> --staging <root> --parent <pid>
+--relaunch <orig args>` and exits. The child (already running the new code)
+waits for the parent to die, replaces the original target with its own image,
+and relaunches the original path with the original args.
 
-| | Artifact | Target resolution | Replace operation | Elevation |
+The staged file is the actual update artifact named by the index. One
+child-process design, three OS-specific apply steps (all move/replace the
+**child's own staged image → the original target**):
+
+| | Child runs as | Original target | Replace operation | Elevation |
 |---|---|---|---|---|
-| **Windows** (installed *and* portable — one code path) | `jipipe-launcher-win64.exe` (entry extracted from `jipipe-launcher-win64.zip`) | `env::current_exe()` | `MoveFileEx` over the exe. Requires the parent process to be dead: the child waits by polling the parent PID via `OpenProcess`/`GetExitCodeProcess` (`windows-sys`, target-gated), ~5 s timeout. | None: `%LOCALAPPDATA%` is user-writable; portable form is wherever the user placed it — writability pre-flight applies. |
-| **Linux, AppImage form** | `jipipe-launcher-linux-x64.AppImage` | **`$APPIMAGE` environment variable** (set by the AppImage runtime). `current_exe()` inside an AppImage is the read-only `/tmp/.mount_*/…` squashfs path and must not be used as the target. | Copy staged file to `<target>.updatetmp` on the same filesystem, `chmod 0755`, `rename()` over the target (atomic; parent's mapped inode stays valid). | None for home-dir installs; a root-installed AppImage (e.g. `/usr/local/bin`) fails the writability pre-flight → silent skip. |
-| **Linux, tar.gz form** | extracted `jipipe-launcher-linux-x64` binary | `env::current_exe()` | same as AppImage form | same |
-| **macOS** | `jipipe-launcher-macos.zip` (the `.app` bundle) | `env::current_exe()` = `…/JIPipe Launcher.app/Contents/MacOS/jipipe-launcher`; the bundle root is three parents up. | Extract zip to a temp dir, then rename the old bundle aside and the new one into place. The temp dir must live in the **same parent directory** as the bundle (e.g. `<Applications>/.jipipe-launcher-update-<version>/`) so both `rename()` calls are same-filesystem and atomic; `/tmp`→`/Applications` renames can cross devices and fail. Strip the `com.apple.quarantine` extended attribute from the new bundle (via the `xattr` crate) so Gatekeeper does not re-prompt more than the known unsigned-app limitation requires. | Bundles in `/Applications` are admin-group-writable; the writability pre-flight covers other locations. |
+| **Windows** (installed *and* portable — one code path) | extracted `jipipe-launcher-win64.exe` from `jipipe-launcher-win64.zip` (in the staging dir) | the original exe (passed as `--target`) | `MoveFileEx` child-image → target with `MOVEFILE_REPLACE_EXISTING`. The parent is dead (child waited for it) and the child runs from the staging copy, so the target is unlocked; the child keeps its staged inode until relaunch. | None: `%LOCALAPPDATA%` is user-writable; portable form is wherever the user placed it — writability pre-flight applies. |
+| **Linux, AppImage form** | the staged `.AppImage` file (in the staging dir) | **`$APPIMAGE` environment variable** (set by the AppImage runtime). `current_exe()` inside an AppImage is the read-only `/tmp/.mount_*/…` squashfs path and must not be used as the target. | Copy child-image to `<target>.updatetmp` on the same filesystem, `chmod 0755`, `rename()` over the target (atomic). The child no longer execs from the squashfs mount, so there is no FUSE-unmount race. | None for home-dir installs; a root-installed AppImage (e.g. `/usr/local/bin`) fails the writability pre-flight → silent skip. |
+| **Linux, tar.gz form** | the staged extracted `jipipe-launcher-linux-x64` binary | the original binary (`--target`) | same as AppImage form | same |
+| **macOS** | the staged bundle's inner binary `…/JIPipe Launcher.app/Contents/MacOS/jipipe-launcher` (in the staging dir) | the original bundle root (passed as `--target`; the parent computes it as three parents up from *its own* `current_exe`) | Extract zip to a staging dir, then rename the old bundle aside and the new one into place. The staging dir must live in the **same parent directory** as the bundle (e.g. `<Applications>/.jipipe-launcher-update-<version>/`) so both `rename()` calls are same-filesystem and atomic; `/tmp`→`/Applications` renames can cross devices and fail. The **child** removes the staging dir after a successful apply (no orphan). Strip the `com.apple.quarantine` extended attribute from the new bundle (via the `xattr` crate) so Gatekeeper does not re-prompt more than the known unsigned-app limitation requires; the parent also strips it from the staged bundle before spawning the child (best-effort, removes one prompt per update). | Bundles in `/Applications` are admin-group-writable; the writability pre-flight covers other locations. |
 
 Form detection (injected for testability, resolved at runtime):
 
@@ -200,8 +216,10 @@ synchronization between `.nsi` and the self-update code. Cost: the
 see Out of scope).
 
 **Why the child waits for the parent** (required on Windows, harmless
-elsewhere): the parent process holds the exe file open; `MoveFileEx` over a
-locked exe fails. Parent polling: `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`
+elsewhere): the parent process holds the original exe file open; `MoveFileEx`
+over a locked exe fails. The child also runs from the staged copy, so waiting
+for the parent guarantees the *target* is unlocked even though the child's own
+image is a different file. Parent polling: `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`
 + `GetExitCodeProcess` on Windows; `kill(pid, 0)` (`libc`, target-gated) on
 Unix.
 
@@ -276,11 +294,14 @@ does not use them.)
     the target; on failure → `UpdatePlan::skip`.
   - Download + SHA-256 verification (reuses `download::download_file`
     plumbing; adds a `sha256` hash-stream verify).
-  - `--self-update` child implementation: wait for parent PID, **clear the
-    pending flag** (written by the parent before its exit; clearing before the
-    replace avoids a stale flag if the child dies between replace and
-    relaunch), apply per OS, relaunch `self --<orig args>`, exit 0; if the
-    replace itself fails, *re-set* the pending flag and exit non-zero.
+  - `--self-update` child implementation: the child **is the staged (new)
+    binary** (see § per-OS mechanism); wait for parent PID, apply the replace
+    (child image → `--target`), **clear the pending flag** after a successful
+    replace (the parent wrote it before exiting; clearing after the replace
+    means a child crash mid-apply leaves the flag set for the next launch's
+    cleanup + version-check retry), remove the staging dir (macOS; best-effort
+    elsewhere), relaunch `--target --<orig args>`, exit 0; if the replace
+    itself fails, *re-set* the pending flag and exit non-zero.
 - **`src/main.rs`** — before any GUI setup: if `--self-update` is present,
   run the child path and process-exit (no window is ever created in this
   mode).
@@ -289,8 +310,8 @@ does not use them.)
   - new `GuiState::UpdatingLauncher { version, downloaded, total, speed_bps }`
     rendering the same progress bar as `Downloading` (heading
     "Updating launcher to {version}…");
-  - on success: stage complete → spawn child → persist pending flag →
-    `std::process::exit(0)`.
+  - on success: stage complete → persist pending flag → spawn the staged
+    (new) binary as the `--self-update` child → `std::process::exit(0)`.
   - transient-failure screen: when the self-update branch fails, show a
     `GuiState::UpdateFailed { version, message }` screen (heading
     "Launcher update failed", the error message, and the note "Continuing
@@ -328,7 +349,7 @@ does not use them.)
 | Target not writable (read-only location, admin-owned, mounted RO) | Skip silently; retried on every launch. |
 | Checksum mismatch (download or staged file) | Transient "Launcher update failed: checksum mismatch" screen, automatically replaced by the continuing JIPipe flow; update retried on next launch. |
 | Download fails (network mid-transfer) | Transient "Launcher update failed" screen, replaced by the continuing JIPipe flow; retried next launch. |
-| Child killed / power loss mid-replace | Pending flag already cleared by the child before the replace (staged file intact) → next launch re-triggers the update normally. If the staged file is corrupt/missing, it is deleted and the flag cleared at startup. |
+| Child killed / power loss mid-replace | Pending flag cleared by the child only once the replace succeeds (restored on replace failure); staged file intact → next launch re-triggers the update normally; corrupt/missing staged file → deleted and flag cleared at startup. |
 | Replace fails (e.g. second launcher instance holds the exe on Windows) | Child restores the pending flag and exits non-zero; next launch: flag found, staged file intact → flag cleared, update re-triggered by the normal version check. |
 | Unsigned replaced binary | Windows SmartScreen / macOS Gatekeeper prompt on the *restarted* launcher (and on JIPipe only for genuinely new JIPipe versions). Accepted; see decision 3 and the signing follow-up. |
 
