@@ -1,6 +1,6 @@
 use crate::instance;
 use crate::platform::{self, LaunchMode};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub fn find_executable(mode: LaunchMode) -> PathBuf {
@@ -10,7 +10,17 @@ pub fn find_executable(mode: LaunchMode) -> PathBuf {
 }
 
 pub fn launch(mode: LaunchMode) -> Result<(), String> {
-    let exe_path = find_executable(mode);
+    launch_in(&instance::get_instance_dir(), mode)
+}
+
+/// Launch the JIPipe/ImageJ executable inside `instance_dir`.
+///
+/// `launch` is the production entry point; tests call this with a
+/// controlled directory so they exercise the real code paths without ever
+/// touching — or spawning — a real installed instance.
+pub fn launch_in(instance_dir: &Path, mode: LaunchMode) -> Result<(), String> {
+    let exe_name = platform::jaunch_executable_name(mode);
+    let exe_path = instance_dir.join(exe_name);
     if !exe_path.exists() {
         return Err(format!(
             "Executable not found: {:?}",
@@ -64,10 +74,34 @@ mod tests {
 
     #[test]
     fn test_launch_fails_when_no_instance() {
-        // When no instance is installed, the executable won't exist
-        let result = launch(LaunchMode::Jipipe);
-        // This should fail because the executable doesn't exist
-        // (unless we happen to have an instance installed, which is unlikely in test env)
-        assert!(result.is_err() || result.is_ok());
+        // Dry-run: point at a guaranteed-empty temp directory so this test
+        // exercises the real not-found code path WITHOUT touching (or
+        // spawning) any actually-installed JIPipe instance. The old version
+        // called `launch(LaunchMode::Jipipe)` directly, which on a machine
+        // with an installed snapshot would spawn a real ~1.4 GB JIPipe JVM,
+        // and its `is_err() || is_ok()` assertion could never catch that.
+        let empty = std::env::temp_dir().join(format!(
+            "jipipe-launcher-test-noinstance-{}-{}",
+            std::process::id(),
+            uuidless_subdir()
+        ));
+        std::fs::create_dir_all(&empty).unwrap();
+        let result = launch_in(&empty, LaunchMode::Jipipe);
+        let _ = std::fs::remove_dir_all(&empty);
+        match result {
+            Err(e) => assert!(
+                e.contains("Executable not found"),
+                "expected an executable-not-found error, got: {e}"
+            ),
+            Ok(()) => panic!("launch_in must fail for a directory with no executable"),
+        }
+    }
+
+    /// A cheap per-test unique suffix so parallel tests don't collide on the
+    /// same temp directory name (no `uuid` dependency needed).
+    fn uuidless_subdir() -> String {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        COUNTER.fetch_add(1, Ordering::Relaxed).to_string()
     }
 }
