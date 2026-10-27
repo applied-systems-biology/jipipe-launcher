@@ -1,9 +1,10 @@
 use crate::api;
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::download::{self, DownloadProgress};
 use crate::instance;
 use crate::launcher;
 use crate::platform::LaunchMode;
+use crate::self_update;
 use crate::theme;
 use egui::{ColorImage, TextureHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +22,11 @@ pub enum ProgressMessage {
     OfflineMode(String),
     Error(String),
     Cancelled,
+    /// The launcher is updating itself (auto-update). Carries the target
+    /// launcher version.
+    UpdatingLauncher(String),
+    /// A launcher self-update failed; the JIPipe flow continues regardless.
+    UpdateFailed(String),
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +43,13 @@ enum GuiState {
     OfflineMode(String),
     Error(String),
     UpToDate(String),
+    UpdatingLauncher {
+        version: String,
+        downloaded: u64,
+        total: u64,
+        speed_bps: f64,
+    },
+    UpdateFailed(String),
 }
 
 /// Theme selection in mockup mode. `FollowSystem` mirrors what the app does
@@ -58,10 +71,12 @@ enum MockupState {
     Offline,
     UpToDate,
     Error,
+    UpdatingLauncher,
+    UpdateFailed,
 }
 
 impl MockupState {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 9] = [
         Self::Checking,
         Self::Downloading,
         Self::Extracting,
@@ -69,6 +84,8 @@ impl MockupState {
         Self::Offline,
         Self::UpToDate,
         Self::Error,
+        Self::UpdatingLauncher,
+        Self::UpdateFailed,
     ];
 
     fn label(self) -> &'static str {
@@ -80,6 +97,8 @@ impl MockupState {
             Self::Offline => "Offline",
             Self::UpToDate => "Up-to-date",
             Self::Error => "Error",
+            Self::UpdatingLauncher => "Updating launcher",
+            Self::UpdateFailed => "Update failed",
         }
     }
 
@@ -95,6 +114,8 @@ impl MockupState {
             GuiState::OfflineMode(_) => Self::Offline,
             GuiState::Error(_) => Self::Error,
             GuiState::UpToDate(_) => Self::UpToDate,
+            GuiState::UpdatingLauncher { .. } => Self::UpdatingLauncher,
+            GuiState::UpdateFailed(_) => Self::UpdateFailed,
         }
     }
 
@@ -117,6 +138,13 @@ impl MockupState {
                 "Cannot connect to server (connection refused). No JIPipe snapshot is installed.\n\nPlease check your internet connection and try again."
                     .to_string(),
             ),
+            Self::UpdatingLauncher => GuiState::UpdatingLauncher {
+                version: version.to_string(),
+                downloaded: 512 * 1024 * 1024,
+                total: 1024 * 1024 * 1024,
+                speed_bps: 15.0 * 1024.0 * 1024.0,
+            },
+            Self::UpdateFailed => GuiState::UpdateFailed("checksum mismatch".to_string()),
         }
     }
 }
@@ -181,11 +209,20 @@ impl LauncherApp {
     /// tests to render each state in isolation (no network, no side effects).
     #[cfg(test)]
     fn new_for_testing(state: GuiState) -> Self {
-        Self {
+        Self::new_with_channel_for_testing(state).0
+    }
+
+    /// Like [`Self::new_for_testing`], but also returns a live
+    /// [`Sender`] feeding the app's receiver, so tests can drive the state
+    /// machine through [`Self::poll_messages`].
+    #[cfg(test)]
+    fn new_with_channel_for_testing(state: GuiState) -> (Self, Sender<ProgressMessage>) {
+        let (tx, rx) = mpsc::channel();
+        let app = Self {
             config: Config::default(),
             mode: LaunchMode::Jipipe,
             state: state.clone(),
-            rx: mpsc::channel().1,
+            rx,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             launch_after: None,
             logo: None,
@@ -193,7 +230,8 @@ impl LauncherApp {
             mockup_theme: MockupTheme::FollowSystem,
             mockup_selected: MockupState::from_state(&state),
             mockup_version: "6.0.0-snapshot42".to_string(),
-        }
+        };
+        (app, tx)
     }
 
     /// Render the launcher's centered content into `ui` for the given state
@@ -283,6 +321,51 @@ impl LauncherApp {
                     }
                     UserIntent::None
                 }
+                GuiState::UpdatingLauncher {
+                    version,
+                    downloaded,
+                    total,
+                    speed_bps,
+                } => {
+                    // Launcher self-update: like Downloading but fully
+                    // automatic — no Cancel button (Global Constraint 1).
+                    ui.label(format!("Updating launcher to {}…", version));
+                    ui.add_space(10.0);
+                    if *total > 0 {
+                        let frac = (*downloaded as f32 / *total as f32).clamp(0.0, 1.0);
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .fill(palette.progress_fill)
+                                .text(format!("{:.1}%", frac * 100.0)),
+                        );
+                        ui.label(format!(
+                            "{} of {}",
+                            format_bytes(*downloaded),
+                            format_bytes(*total)
+                        ));
+                        if *speed_bps >= 1.0 {
+                            let remaining = (*total as f64 - *downloaded as f64).max(0.0);
+                            let eta_secs = remaining / *speed_bps;
+                            ui.label(format!(
+                                "{}  ·  {} remaining",
+                                format_speed(*speed_bps),
+                                format_duration(eta_secs)
+                            ));
+                        }
+                    } else {
+                        // Unknown total: animate so the bar visibly moves.
+                        ui.add(
+                            egui::ProgressBar::new(0.5)
+                                .animate(true)
+                                .fill(palette.progress_fill)
+                                .text(format_bytes(*downloaded)),
+                        );
+                        if *speed_bps >= 1.0 {
+                            ui.label(format_speed(*speed_bps));
+                        }
+                    }
+                    UserIntent::None
+                }
                 GuiState::Extracting(version) => {
                     ui.label(format!("Installing JIPipe {}...", version));
                     ui.add_space(10.0);
@@ -321,6 +404,24 @@ impl LauncherApp {
                     } else {
                         UserIntent::None
                     }
+                }
+                GuiState::UpdateFailed(msg) => {
+                    // Transient: the JIPipe flow's next message replaces this
+                    // screen, so there is no button to dismiss it.
+                    ui.label(
+                        egui::RichText::new("Launcher update failed")
+                            .color(palette.danger)
+                            .strong(),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(msg);
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new("Continuing with JIPipe…")
+                            .color(palette.muted)
+                            .small(),
+                    );
+                    UserIntent::None
                 }
             };
 
@@ -494,6 +595,13 @@ impl LauncherApp {
                             total: p.total,
                             speed_bps: p.speed_bps,
                         };
+                    } else if let GuiState::UpdatingLauncher { version, .. } = &self.state {
+                        self.state = GuiState::UpdatingLauncher {
+                            version: version.clone(),
+                            downloaded: p.downloaded,
+                            total: p.total,
+                            speed_bps: p.speed_bps,
+                        };
                     } else {
                         self.state = GuiState::Downloading {
                             version: String::new(),
@@ -531,6 +639,17 @@ impl LauncherApp {
                 }
                 ProgressMessage::Cancelled => {
                     self.state = GuiState::Error("Download cancelled".to_string());
+                }
+                ProgressMessage::UpdatingLauncher(version) => {
+                    self.state = GuiState::UpdatingLauncher {
+                        version: version.clone(),
+                        downloaded: 0,
+                        total: 0,
+                        speed_bps: 0.0,
+                    };
+                }
+                ProgressMessage::UpdateFailed(msg) => {
+                    self.state = GuiState::UpdateFailed(msg.clone());
                 }
             }
             ctx.request_repaint();
@@ -625,6 +744,68 @@ fn spawn_worker(
 
         match api::fetch_latest_snapshot(&config.api_base_url) {
             Ok(snapshot) => {
+                // Launcher self-update check (reuses this same API response). On any
+                // failure, send the transient UpdateFailed message and CONTINUE with the
+                // JIPipe flow below in this same thread — a launcher-update failure never
+                // blocks the launch (spec requirement 5). The JIPipe flow's first message
+                // replaces the UpdateFailed screen.
+                let form = self_update::detect_form();
+                let current_exe = std::env::current_exe().unwrap_or_default();
+                let appimage = std::env::var_os("APPIMAGE").map(std::path::PathBuf::from);
+                if let self_update::UpdateAction::Proceed(plan) =
+                    self_update::select_plan(&snapshot, form, &current_exe, appimage.as_deref())
+                {
+                    send_progress(
+                        &tx,
+                        &ctx,
+                        ProgressMessage::UpdatingLauncher(plan.version.clone()),
+                    );
+                    let update_failed = match self_update::download_and_stage(
+                        &plan,
+                        |downloaded, total, speed_bps| {
+                            send_progress(
+                                &tx,
+                                &ctx,
+                                ProgressMessage::DownloadProgress(DownloadProgress {
+                                    downloaded,
+                                    total,
+                                    speed_bps,
+                                }),
+                            );
+                        },
+                        &cancel_flag,
+                    ) {
+                        Ok(staged) => {
+                            let mut cfg = config.clone();
+                            cfg.set_pending_launcher_update(config::PendingLauncherUpdate {
+                                version: staged.plan.version.clone(),
+                                staged_path: staged.staged_path.clone(),
+                                sha256: staged.sha256.clone(),
+                            });
+                            let _ = cfg.save();
+                            let relaunch_args: Vec<String> = std::env::args().skip(1).collect();
+                            match std::process::Command::new(
+                                std::env::current_exe().ok().unwrap_or_default(),
+                            )
+                            .arg("--self-update")
+                            .arg(&staged.staged_path)
+                            .arg("--parent")
+                            .arg(std::process::id().to_string())
+                            .arg("--relaunch")
+                            .args(&relaunch_args)
+                            .spawn()
+                            {
+                                Ok(_) => std::process::exit(0),
+                                Err(e) => Some(format!("Failed to start launcher update: {}", e)),
+                            }
+                        }
+                        Err(e) => Some(format!("Launcher update failed: {}", e)),
+                    };
+                    if let Some(err) = update_failed {
+                        send_progress(&tx, &ctx, ProgressMessage::UpdateFailed(err));
+                    }
+                }
+
                 let needs_update = config
                     .installed_version
                     .as_ref()
@@ -1047,6 +1228,54 @@ mod tests {
     }
 
     #[test]
+    fn render_updating_launcher_paints_progress_bar() {
+        let shapes = render_shapes(
+            GuiState::UpdatingLauncher {
+                version: "0.2.0".to_string(),
+                downloaded: 5,
+                total: 10,
+                speed_bps: 0.0,
+            },
+            egui::Theme::Light,
+        );
+        let fills = rect_fills(&shapes);
+        assert!(
+            fills.contains(&theme::LIGHT.progress_fill),
+            "the progress bar must be filled with the JIPipe primary color (painted fills: {fills:?})"
+        );
+        assert!(
+            fills.contains(&theme::LIGHT.extreme_bg),
+            "the progress bar track must use the JIPipe extreme bg color (painted fills: {fills:?})"
+        );
+        // The heading names the launcher target version.
+        assert!(
+            text_section_color(&shapes, "Updating launcher to").is_some(),
+            "the heading must read 'Updating launcher to …' (texts: {:?})",
+            all_text(&shapes)
+        );
+    }
+
+    #[test]
+    fn render_update_failed_shows_danger_heading() {
+        let shapes = render_shapes(
+            GuiState::UpdateFailed("checksum mismatch".to_string()),
+            egui::Theme::Light,
+        );
+        // The heading uses JIPipe's danger color, not egui's stock red.
+        assert_eq!(
+            text_section_color(&shapes, "Launcher update failed"),
+            Some(theme::LIGHT.danger),
+            "the 'Launcher update failed' heading must use the JIPipe danger color"
+        );
+        // The muted note tells the user the JIPipe flow continues.
+        assert!(
+            text_section_color(&shapes, "Continuing with JIPipe").is_some(),
+            "the 'Continuing with JIPipe…' note must be present (texts: {:?})",
+            all_text(&shapes)
+        );
+    }
+
+    #[test]
     fn render_follows_dark_system_theme() {
         let shapes = render_shapes(
             GuiState::Downloading {
@@ -1093,7 +1322,7 @@ mod tests {
         labels.sort_unstable();
         labels.dedup();
         assert_eq!(labels.len(), total, "each mockup state needs a distinct label");
-        assert_eq!(MockupState::ALL.len(), 7);
+        assert_eq!(MockupState::ALL.len(), 9);
     }
 
     #[test]
@@ -1250,6 +1479,22 @@ mod tests {
             Some(theme::FONT_HUGE),
             "the heading must use JIPipe's huge (16pt) font size"
         );
+    }
+
+    #[test]
+    fn update_failed_state_is_replaced_by_jipipe_flow() {
+        let (mut app, tx) = LauncherApp::new_with_channel_for_testing(GuiState::Checking);
+        let ctx = egui::Context::default();
+        tx.send(ProgressMessage::UpdateFailed("checksum mismatch".into()))
+            .unwrap();
+        app.poll_messages(&ctx);
+        assert!(matches!(app.state, GuiState::UpdateFailed(_)));
+        // The JIPipe flow's first message (any of UpToDate/Downloading/OfflineMode)
+        // replaces the failure screen:
+        tx.send(ProgressMessage::UpToDate("6.0.0 (snapshot 1)".into()))
+            .unwrap();
+        app.poll_messages(&ctx);
+        assert!(matches!(app.state, GuiState::UpToDate(_)));
     }
 }
 
