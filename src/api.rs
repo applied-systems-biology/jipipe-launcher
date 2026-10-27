@@ -16,6 +16,8 @@ pub struct ReleaseData {
     pub release_date: Option<String>,
     pub summary: Option<String>,
     pub downloads: Option<Vec<ApiDownload>>,
+    #[serde(rename = "launcherVersion", default)]
+    pub launcher_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -25,6 +27,8 @@ pub struct ApiDownload {
     pub url: Option<String>,
     #[serde(rename = "mirrorUrl")]
     pub mirror_url: Option<String>,
+    #[serde(rename = "sha256Url", default)]
+    pub sha256_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +36,7 @@ pub struct SnapshotInfo {
     pub version: String,
     pub downloads: Vec<DownloadInfo>,
     pub release_date: Option<String>,
+    pub launcher_version: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +45,7 @@ pub struct DownloadInfo {
     pub url: String,
     pub mirror_url: Option<String>,
     pub os: String,
+    pub sha256_url: Option<String>,
 }
 
 pub fn fetch_latest_snapshot(api_base_url: &str) -> Result<SnapshotInfo, String> {
@@ -75,6 +81,7 @@ pub fn fetch_latest_snapshot(api_base_url: &str) -> Result<SnapshotInfo, String>
                 url,
                 mirror_url: d.mirror_url,
                 os: d.os.unwrap_or_else(|| "misc".to_string()),
+                sha256_url: d.sha256_url,
             })
         })
         .collect();
@@ -82,6 +89,7 @@ pub fn fetch_latest_snapshot(api_base_url: &str) -> Result<SnapshotInfo, String>
         version,
         downloads,
         release_date: data.release_date,
+        launcher_version: data.launcher_version,
     })
 }
 
@@ -106,10 +114,11 @@ mod tests {
                 "release-date": "2026-09-14T10:00:00Z",
                 "summary": "Latest snapshot",
                 "downloads": [
-                    {"os": "linux", "name": "Portable package (*.tar.gz)", "url": "https://example.com/JIPipe-6.0.0-snapshot123-Linux64.tar.gz"},
+                    {"os": "linux", "name": "Portable package (*.tar.gz)", "url": "https://example.com/JIPipe-6.0.0-snapshot123-Linux64.tar.gz", "sha256Url": "https://example.com/L64.tar.gz.sha256"},
                     {"os": "windows", "name": "Portable package (*.zip)", "url": "https://example.com/JIPipe-6.0.0-snapshot123-Win64.zip"},
                     {"os": "macos", "name": "App (*.zip)", "url": "https://example.com/JIPipe-6.0.0-snapshot123-macOS.zip"}
-                ]
+                ],
+                "launcherVersion": "2.1.0"
             }
         }"#;
         let resp: ApiResponse = serde_json::from_str(json).unwrap();
@@ -117,6 +126,39 @@ mod tests {
         let data = resp.data.unwrap();
         assert_eq!(data.version, Some("6.0.0 (snapshot 123)".to_string()));
         assert_eq!(data.downloads.as_ref().unwrap().len(), 3);
+        assert_eq!(data.launcher_version, Some("2.1.0".to_string()));
+        // The Linux download is at index 0 in this fixture (the brief's
+        // [1] pointed at the Windows entry).
+        assert_eq!(
+            data.downloads.as_ref().unwrap()[0].sha256_url,
+            Some("https://example.com/L64.tar.gz.sha256".to_string())
+        );
+    }
+
+    #[test]
+    fn test_deserialize_snapshot_with_launcher_version() {
+        let json = r#"{
+            "data": {
+                "version": "6.0.0 (snapshot 123)",
+                "launcherVersion": "2.1.0",
+                "downloads": [
+                    {"os": "misc", "name": "Launcher (Linux .AppImage)",
+                     "url": "https://example.com/a.AppImage",
+                     "sha256Url": "https://example.com/a.AppImage.sha256"}
+                ]
+            }
+        }"#;
+        let resp: ApiResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(resp.data.as_ref().unwrap().launcher_version.as_deref(), Some("2.1.0"));
+    }
+
+    #[test]
+    fn test_download_without_sha256_url_deserializes() {
+        // Old CMS responses (no sha256Url at all) must keep parsing.
+        let json = r#"{"os": "misc", "name": "Launcher (macOS .zip)",
+                       "url": "https://example.com/m.zip"}"#;
+        let d: ApiDownload = serde_json::from_str(json).unwrap();
+        assert_eq!(d.sha256_url, None);
     }
 
     #[test]
@@ -148,12 +190,14 @@ mod tests {
                 url: "https://example.com/JIPipe-Win64.zip".to_string(),
                 mirror_url: None,
                 os: "windows".to_string(),
+                sha256_url: None,
             },
             DownloadInfo {
                 name: "Linux tar.gz".to_string(),
                 url: "https://example.com/JIPipe-Linux64.tar.gz".to_string(),
                 mirror_url: None,
                 os: "linux".to_string(),
+                sha256_url: None,
             },
         ];
         let selected = select_platform_download(&downloads);
@@ -169,6 +213,7 @@ mod tests {
                 url: "https://example.com/JIPipe.jar".to_string(),
                 mirror_url: None,
                 os: "misc".to_string(),
+                sha256_url: None,
             },
         ];
         let selected = select_platform_download(&downloads);
