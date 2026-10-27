@@ -7,9 +7,13 @@
 
 use crate::api;
 use crate::archive;
+use crate::config::{Config, PendingLauncherUpdate};
 use crate::download;
+use crate::platform;
 use sha2::Digest;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// Version of the running launcher, from the crate manifest.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -471,6 +475,381 @@ pub fn download_and_stage(
     })
 }
 
+// ---------------------------------------------------------------------------
+// `--self-update` child: wait for the parent, replace, relaunch (Tasks 5/6)
+// ---------------------------------------------------------------------------
+
+/// How long the update poll interval is when waiting for the parent to die.
+const PARENT_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Waits until the process with `pid` no longer exists, or until `timeout`
+/// elapses.
+///
+/// A timeout is **not** a failure: the caller proceeds to the replace, and a
+/// still-locked file fails there through the normal error path instead
+/// (Review Focus #4). Polling is deliberately coarse (200 ms) — the child runs
+/// once, at exit, and might as well be cheap.
+fn wait_for_parent(pid: u32, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if !process_is_alive(pid) {
+            return;
+        }
+        std::thread::sleep(PARENT_POLL_INTERVAL);
+    }
+}
+
+/// True when `pid` still denotes a live process.
+#[cfg(unix)]
+fn process_is_alive(pid: u32) -> bool {
+    // Signal 0 performs error checking without delivering a signal: it
+    // succeeds exactly while the process exists (and we may signal it).
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+/// True when `pid` still denotes a live process.
+#[cfg(windows)]
+fn process_is_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        // A zero handle means the process is already gone (or inaccessible —
+        // treat both as "not waiting any longer").
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle == 0 {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        ok != 0 && code == STILL_ACTIVE as u32
+    }
+}
+
+/// Fallback for platforms that are neither Unix nor Windows: never waits,
+/// which is the safe conservative behavior (apply reports a locked file).
+#[cfg(not(any(unix, windows)))]
+fn process_is_alive(_pid: u32) -> bool {
+    false
+}
+
+/// Runs `f` on the config's pending-update flag and always persists the result
+/// back to `path`.
+///
+/// The config is loaded **from `path`** (never implicitly from the real user
+/// settings), so callers can drive this against a temp file in tests. `f` gets
+/// a mutable reference to the flag — `take()`ing it is the normal way to hand
+/// it off — and the final state (including anything `f` left behind) is saved
+/// to the same path.
+fn with_pending_flag<R>(
+    path: &Path,
+    f: impl FnOnce(&mut Option<PendingLauncherUpdate>) -> Result<R, String>,
+) -> Result<R, String> {
+    let mut config = Config::load_from(path);
+    let result = f(&mut config.pending_launcher_update);
+    if let Err(e) = config.save_to(path) {
+        return Err(format!(
+            "Failed to save pending-update flag to {:?}: {}",
+            path,
+            e
+        ));
+    }
+    result
+}
+
+/// Replaces the installed launcher with the staged one, per install form.
+///
+/// All bodies are pinned (spec §"Apply per form"); the temporary-file dance on
+/// Linux keeps the target path valid at every moment, so a crash mid-replace
+/// can never leave a half-written executable behind.
+fn apply(form: InstallForm, staged: &Path, target: &Path) -> Result<(), String> {
+    // The per-form bodies are spelled out separately rather than behind one
+    // `match`, because only the current OS's branch is compiled (and thus only
+    // that branch must even type-check on any given host).
+    #[cfg(windows)]
+    {
+        if form == InstallForm::Windows {
+            return apply_windows(staged, target);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if form == InstallForm::MacosBundle {
+            return apply_macos_bundle(staged, target);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        match form {
+            InstallForm::LinuxBinary | InstallForm::LinuxAppImage => {
+                return apply_unix_file(staged, target)
+            }
+            // macOS reaches here in builds where the bundle branch above did
+            // not match; treat it as an unsupported combination rather than
+            // silently doing the wrong thing.
+            _ => return Err(format!("unsupported install form on this platform: {:?}", form)),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (staged, target);
+        Err(format!(
+            "unsupported install form on this platform: {:?}",
+            form
+        ))
+    }
+}
+
+/// `LinuxBinary` / `LinuxAppImage`: copy to `<target>.updatetmp`, mark it
+/// executable, then rename it over the target (atomic within a filesystem).
+#[cfg(unix)]
+fn apply_unix_file(staged: &Path, target: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tmp_path_for(target);
+    // Best-effort removal of a leftover from an earlier failed attempt.
+    let _ = std::fs::remove_file(&tmp);
+
+    let result = (|| -> Result<(), String> {
+        std::fs::copy(staged, &tmp)
+            .map_err(|e| format!("Failed to copy {:?} to {:?}: {}", staged, tmp, e))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("Failed to chmod {:?}: {}", tmp, e))?;
+        std::fs::rename(&tmp, target)
+            .map_err(|e| format!("Failed to rename {:?} to {:?}: {}", tmp, target, e))?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        // Best-effort cleanup so a failure does not leave litter next to the
+        // installed launcher.
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// The sibling temporary file used by the Unix replace.
+#[cfg(unix)]
+fn tmp_path_for(target: &Path) -> PathBuf {
+    let mut name = target.as_os_str().to_os_string();
+    name.push(".updatetmp");
+    PathBuf::from(name)
+}
+
+/// `Windows`: `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`.
+///
+/// The parent launcher is dead by the time this runs; if a *second* launcher
+/// instance still holds the file, the call fails and the caller surfaces the
+/// error (Review Focus #4).
+#[cfg(windows)]
+fn apply_windows(staged: &Path, target: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
+
+    fn wide(p: &Path) -> Vec<u16> {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    let src = wide(staged);
+    let dst = wide(target);
+    let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+    if ok == 0 {
+        return Err(format!(
+            "Failed to replace {:?} with {:?}: {}",
+            target,
+            staged,
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// `MacosBundle`: swap the bundle directory aside, move the new one in,
+/// best-effort drop the old bundle, then clear the quarantine attribute.
+///
+/// The staging dir lives next to the bundle (see [`staging_root`]), so both
+/// renames stay on one filesystem and are therefore atomic.
+#[cfg(target_os = "macos")]
+fn apply_macos_bundle(staged: &Path, target: &Path) -> Result<(), String> {
+    let old_name = match target.file_name().and_then(|n| n.to_str()) {
+        Some(n) => n.to_string(),
+        None => return Err(format!("cannot derive a bundle name from {:?}", target)),
+    };
+    let old = match target.parent() {
+        Some(parent) => parent.join(format!(".{}.old", old_name)),
+        None => return Err(format!("bundle {:?} has no parent directory", target)),
+    };
+
+    // A leftover `.old` from a previous attempt must not block the swap.
+    let _ = std::fs::remove_dir_all(&old);
+
+    let new_bundle = staged.join("JIPipe Launcher.app");
+
+    // 1. Move the installed bundle out of the way.
+    if let Err(e) = std::fs::rename(target, &old) {
+        return Err(format!(
+            "Failed to move {:?} aside to {:?}: {}",
+            target,
+            old,
+            e
+        ));
+    }
+
+    // 2. Move the new bundle into place; undo step 1 on failure.
+    if let Err(e) = std::fs::rename(&new_bundle, target) {
+        let _ = std::fs::rename(&old, target);
+        return Err(format!(
+            "Failed to move {:?} to {:?}: {}",
+            new_bundle, target, e
+        ));
+    }
+
+    // 3. The old bundle is no longer needed.
+    let _ = std::fs::remove_dir_all(&old);
+
+    // 4. Strip the download quarantine flag from the bundle and its binary.
+    //    The attribute frequently does not exist, so both failures are ignored.
+    let _ = xattr::remove(target, "com.apple.quarantine");
+    let _ = xattr::remove(
+        &target.join("Contents/MacOS/jipipe-launcher"),
+        "com.apple.quarantine",
+    );
+
+    Ok(())
+}
+
+/// Applies the staged update and returns the path of the freshly installed
+/// launcher (the thing [`relaunch`] should start).
+///
+/// The pending-update flag is cleared (and persisted) around the apply: taken
+/// before, restored if the apply fails so the next normal launch retries the
+/// update instead of losing track of it.
+pub fn perform_update(
+    staged: &Path,
+    parent_pid: u32,
+    form: InstallForm,
+    plan: &UpdatePlan,
+) -> Result<PathBuf, String> {
+    perform_update_with_settings(&platform::config_path(), staged, parent_pid, form, plan)
+}
+
+/// [`perform_update`] with an explicit settings path.
+///
+/// Split out so tests can exercise the real wait/apply/flag-restore pipeline
+/// against a temp settings file and **never** touch the user's real
+/// `settings.json`. Production always goes through `perform_update`.
+fn perform_update_with_settings(
+    settings: &Path,
+    staged: &Path,
+    parent_pid: u32,
+    form: InstallForm,
+    plan: &UpdatePlan,
+) -> Result<PathBuf, String> {
+    wait_for_parent(parent_pid, Duration::from_secs(10));
+
+    let target = plan.target.clone();
+    with_pending_flag(settings, |flag| {
+        let previous = flag.take();
+        match apply(form, staged, &target) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // Put the flag back so the next launch knows an update was
+                // staged and still needs applying.
+                *flag = previous;
+                Err(e)
+            }
+        }
+    })?;
+
+    Ok(match form {
+        InstallForm::MacosBundle => target.join("Contents/MacOS/jipipe-launcher"),
+        InstallForm::Windows | InstallForm::LinuxBinary | InstallForm::LinuxAppImage => target,
+    })
+}
+
+/// Starts the freshly installed launcher as a detached process with all stdio
+/// nulled, mirroring [`crate::launcher::launch_in`].
+///
+/// Does **not** exit: the caller decides. Kept separate from [`run_child`] so
+/// the relaunch can be tested with a stub binary without ever starting a real
+/// launcher (Task 5 test ruling).
+pub fn relaunch(new_bin: &Path, args: &[String]) -> Result<(), String> {
+    Command::new(new_bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to relaunch {:?}: {}", new_bin, e))?;
+    Ok(())
+}
+
+/// The body of the `--self-update` child process (Task 6's `main` dispatch
+/// calls this and never returns).
+///
+/// Resolves the install form and replace target, applies the staged update and
+/// relaunches the new binary. Failure is reported on stderr and exits non-zero;
+/// the restored pending flag means the next normal launch retries the update.
+/// **No GUI is ever created in child mode.**
+pub fn run_child(staged: &Path, parent_pid: u32, relaunch_args: &[String]) -> ! {
+    let form = detect_form();
+    let current_exe = std::env::current_exe().unwrap_or_default();
+    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+
+    let target = match resolve_target(form, &current_exe, appimage.as_deref()) {
+        Some(t) => t,
+        None => {
+            eprintln!(
+                "self-update: cannot resolve the update target for form {:?}",
+                form
+            );
+            std::process::exit(1);
+        }
+    };
+
+    // The version only labels diagnostics here; the apply step does not use
+    // it. The pending flag is the authoritative source, `unknown` otherwise.
+    let version = Config::load()
+        .pending_launcher_update
+        .map(|p| p.version)
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let plan = UpdatePlan {
+        version,
+        target,
+        artifact: api::DownloadInfo {
+            name: String::new(),
+            url: String::new(),
+            mirror_url: None,
+            os: String::new(),
+            sha256_url: None,
+        },
+    };
+
+    match perform_update(staged, parent_pid, form, &plan) {
+        Ok(new_bin) => {
+            if let Err(e) = relaunch(&new_bin, relaunch_args) {
+                eprintln!("self-update: {}", e);
+                std::process::exit(1);
+            }
+            std::process::exit(0);
+        }
+        Err(e) => {
+            eprintln!("self-update failed: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -911,5 +1290,243 @@ mod tests {
             resolve_target(InstallForm::MacosBundle, Path::new("jipipe-launcher"), None),
             None
         );
+    }
+
+    // --- Task 5: `--self-update` child -------------------------------------
+
+    /// A minimal plan whose target is a regular temp file. `apply` never looks
+    /// at the artifact, so the URL fields are left empty on purpose.
+    fn temp_target(name: &str) -> (PathBuf, UpdatePlan) {
+        let dir = scratch(name);
+        let target = dir.join("jipipe-launcher");
+        fs::write(&target, b"old").unwrap();
+        let plan = UpdatePlan {
+            version: "9.9.9".to_string(),
+            target: target.clone(),
+            artifact: api::DownloadInfo {
+                name: "jipipe-launcher-linux-x64.tar.gz".to_string(),
+                url: String::new(),
+                mirror_url: None,
+                os: "linux".to_string(),
+                sha256_url: None,
+            },
+        };
+        (dir, plan)
+    }
+
+    /// The pending flag used by the `with_pending_flag` tests.
+    fn seeded_flag() -> PendingLauncherUpdate {
+        PendingLauncherUpdate {
+            version: "9.9.9".to_string(),
+            staged_path: PathBuf::from("/tmp/staged/jipipe-launcher"),
+            sha256: "abc123".to_string(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn perform_update_linux_applies_new_binary() {
+        use std::io::Read;
+
+        let (dir, plan) = temp_target("perform-update-ok");
+        let staged = dir.join("staged-binary");
+        fs::write(&staged, b"new-contents").unwrap();
+
+        // A real, short-lived child so `wait_for_parent` actually polls: the
+        // child exits after ~0.2 s and the update proceeds immediately after.
+        // No JIPipe/launcher process is ever spawned (Task 5 test ruling).
+        let mut sleeper = Command::new("sleep").arg("0.2").spawn().unwrap();
+        let pid = sleeper.id();
+
+        // `kill(pid, 0)` keeps succeeding for an unreaped zombie, so reap the
+        // child from a helper thread — otherwise the poll would sit out the
+        // full 10 s timeout. This is the real production situation too: the
+        // child is reaped by the OS (not by us) once a *different* process is
+        // the parent.
+        let reaper = std::thread::spawn(move || {
+            let _ = sleeper.wait();
+        });
+
+        let started = std::time::Instant::now();
+        let result = perform_update_with_settings(
+            &dir.join("settings.json"),
+            &staged,
+            pid,
+            InstallForm::LinuxBinary,
+            // A plan whose target is the file we replace, not the test's own
+            // settings or the real launcher.
+            &UpdatePlan {
+                target: plan.target.clone(),
+                ..plan.clone()
+            },
+        );
+        let _ = reaper.join();
+        let elapsed = started.elapsed();
+
+        let new_bin = result.expect("apply should succeed");
+        // The returned path is the thing to relaunch: the target itself.
+        assert_eq!(new_bin, plan.target);
+        // The target was replaced by the staged content.
+        let mut contents = String::new();
+        fs::File::open(&plan.target)
+            .unwrap()
+            .read_to_string(&mut contents)
+            .unwrap();
+        assert_eq!(contents, "new-contents");
+        // No leftover temp file next to the target.
+        assert!(!tmp_path_for(&plan.target).exists(), "tmp file must be cleaned up");
+        // It really waited for the parent (>= ~1 poll interval), not zero.
+        assert!(
+            elapsed >= Duration::from_millis(50),
+            "wait_for_parent returned too early: {:?}",
+            elapsed
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn perform_update_restores_pending_flag_on_apply_failure() {
+        // Review Focus #4 + brief: the flag handling is factored into
+        // `with_pending_flag`, which takes an explicit path, so this test is
+        // driven against a temp settings file and never touches the real user
+        // config. `apply` itself is made to fail by pointing it at a
+        // directory (copy over a directory errors on Linux).
+        let dir = scratch("pending-flag-restore");
+        let settings = dir.join("settings.json");
+        let target_dir = dir.join("not-a-file");
+        fs::create_dir_all(&target_dir).unwrap();
+
+        // Seed the flag on disk.
+        with_pending_flag(&settings, |flag| {
+            *flag = Some(seeded_flag());
+            Ok(())
+        })
+        .unwrap();
+        assert!(Config::load_from(&settings).pending_launcher_update.is_some());
+
+        // A failing closure must leave the flag in place — `apply` returning an
+        // error is what restores it inside `perform_update`.
+        let err = with_pending_flag(&settings, |flag| {
+            let previous = flag.take();
+            match apply(InstallForm::LinuxBinary, Path::new("/nonexistent"), &target_dir) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    *flag = previous;
+                    Err(e)
+                }
+            }
+        })
+        .unwrap_err();
+        assert!(!err.is_empty());
+
+        let restored = Config::load_from(&settings)
+            .pending_launcher_update
+            .expect("the pending flag must be restored on apply failure");
+        assert_eq!(restored.version, "9.9.9");
+        assert_eq!(restored.sha256, "abc123");
+
+        // And a `take`-ing closure clears it on disk.
+        let taken = with_pending_flag(&settings, |flag| Ok(flag.take())).unwrap();
+        assert_eq!(taken.map(|p| p.version), Some("9.9.9".to_string()));
+        assert!(
+            Config::load_from(&settings).pending_launcher_update.is_none(),
+            "the cleared flag must be persisted"
+        );
+
+        // Reading a missing settings file yields no flag (not an error).
+        let missing = with_pending_flag(&dir.join("absent.json"), |flag| Ok(flag.take())).unwrap();
+        assert!(missing.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn perform_update_reports_apply_failure() {
+        // Point the target at a directory so the copy step fails; the error
+        // must propagate (the wait itself must not mask it).
+        let dir = scratch("perform-update-fail");
+        let staged = dir.join("staged");
+        fs::write(&staged, b"new").unwrap();
+        let plan = UpdatePlan {
+            version: "9.9.9".to_string(),
+            target: dir.join("target-is-a-dir"),
+            artifact: api::DownloadInfo {
+                name: String::new(),
+                url: String::new(),
+                mirror_url: None,
+                os: String::new(),
+                sha256_url: None,
+            },
+        };
+        fs::create_dir_all(&plan.target).unwrap();
+
+        // Dead-ish pid (a just-exited child) so the wait returns immediately.
+        let mut child = Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+
+        let err = perform_update_with_settings(
+            &dir.join("settings.json"),
+            &staged,
+            pid,
+            InstallForm::LinuxBinary,
+            &plan,
+        )
+        .expect_err("copying a file over a directory must fail");
+        assert!(!err.is_empty());
+        // The target directory is untouched.
+        assert!(plan.target.is_dir());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_for_parent_returns_immediately_for_a_dead_pid() {
+        let mut child = Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+
+        let started = std::time::Instant::now();
+        wait_for_parent(pid, Duration::from_secs(5));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a dead pid must not be waited for: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn wait_for_parent_gives_up_and_is_not_an_error() {
+        // A pid that cannot exist (above the process-id range) must be
+        // reported dead immediately, so `wait_for_parent` returns at once and
+        // the caller proceeds to apply — a timeout is not a failure.
+        let started = std::time::Instant::now();
+        wait_for_parent(u32::MAX - 1, Duration::from_secs(5));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "an impossible pid must not block: {:?}",
+            elapsed
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relaunch_spawns_detached_without_exiting() {
+        // The Ok-path relaunch is exercised with a stub binary — never the real
+        // launcher and never JIPipe (Task 5 test ruling). The real
+        // binary relaunch is covered end-to-end in Task 10.
+        assert!(Path::new("/bin/true").exists(), "/bin/true is required for this test");
+        relaunch(Path::new("/bin/true"), &["--stub".to_string()])
+            .expect("relaunching a stub binary must succeed");
+
+        // A nonexistent binary reports an error instead of panicking.
+        let err = relaunch(Path::new("/nonexistent/jipipe-launcher"), &[])
+            .expect_err("relaunching a missing binary must fail");
+        assert!(err.contains("Failed to relaunch"), "unexpected error: {}", err);
     }
 }

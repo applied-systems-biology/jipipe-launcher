@@ -1,7 +1,7 @@
 use crate::platform;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingLauncherUpdate {
@@ -42,8 +42,17 @@ impl Default for Config {
 
 impl Config {
     pub fn load() -> Config {
-        let path = platform::config_path();
-        match fs::read_to_string(&path) {
+        Config::load_from(&platform::config_path())
+    }
+
+    /// Loads the config from an explicit path.
+    ///
+    /// `load()` delegates here; production behavior is identical. Explicit
+    /// paths exist so callers — notably the `--self-update` child and its
+    /// tests — can operate on a settings file without touching the real user
+    /// config.
+    pub fn load_from(path: &Path) -> Config {
+        match fs::read_to_string(path) {
             Ok(content) => serde_json::from_str(&content).unwrap_or_else(|e| {
                 eprintln!("Warning: Failed to parse config at {:?}: {}, using defaults", path, e);
                 Config::default()
@@ -53,13 +62,17 @@ impl Config {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = platform::config_path();
+        self.save_to(&platform::config_path())
+    }
+
+    /// Writes the config to an explicit path (see [`Config::load_from`]).
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let content = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        fs::write(&path, content)?;
+        fs::write(path, content)?;
         Ok(())
     }
 
@@ -173,4 +186,32 @@ mod tests {
         assert!(config.pending_launcher_update.is_none());
         assert!(config.take_pending_launcher_update().is_none());
     }
+
+    #[test]
+    fn load_from_and_save_to_use_the_explicit_path() {
+        // The explicit-path pair must never fall back to the real user
+        // settings file: round-trip through a temp path and confirm the value
+        // lands there.
+        let path = std::env::temp_dir().join(format!(
+            "jipipe-launcher-config-test-{}-{}.json",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_file(&path);
+
+        // Missing file → defaults.
+        let missing = Config::load_from(&path);
+        assert_eq!(missing.api_base_url, "https://jipipe.hki-jena.de");
+
+        let mut config = Config::default();
+        config.installed_version = Some("6.0.0".to_string());
+        config.save_to(&path).unwrap();
+
+        let reloaded = Config::load_from(&path);
+        assert_eq!(reloaded.installed_version, Some("6.0.0".to_string()));
+
+        let _ = fs::remove_file(&path);
+    }
+
+    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 }
