@@ -94,13 +94,17 @@ These were decided with the author on 2026-10-26 and are binding for this work:
    unimpeded. The user's original action (launching JIPipe) is never lost.
 4. If the install location is not writable by the current user, the
    self-update is skipped **silently** and the JIPipe flow proceeds.
-5. Any self-update failure (network, checksum, replace) is surfaced on the
-   existing error screen with Retry/Close; the JIPipe flow is not blocked by a
-   failed *launcher* update — a retried JIPipe launch from the error screen
-   must still be possible.
+5. Any self-update failure (network, checksum, replace) is surfaced on a
+   **transient** "Launcher update failed" screen while the JIPipe flow
+   continues unblocked in the same launch — the next JIPipe-progress message
+   replaces the failure screen automatically (no user interaction; a failed
+   *launcher* update must never lock the user out of JIPipe). The update is
+   retried on the next launch.
 6. A failed or interrupted replace (e.g. power loss) is detected on the next
-   launch via a pending-update flag in `settings.json` and reported on the
-   error screen.
+   launch via a pending-update flag in `settings.json`: a corrupt or missing
+   staged artifact is deleted and the flag cleared; a repeated failure is
+   reported via the transient screen of requirement 5. The flag is a
+   diagnostic and cleanup trigger, never a gate.
 7. The update index must only contain tagged launcher versions. If no tagged
    launcher version exists, the launcher self-update path is dormant (no
    entries in the index) and the JIPipe flow is unaffected.
@@ -287,20 +291,27 @@ does not use them.)
     "Updating launcher to {version}…");
   - on success: stage complete → spawn child → persist pending flag →
     `std::process::exit(0)`.
-  - pending-flag recovery (deterministic rule; the flag is a diagnostic, not a
-    gate): at startup, if `settings.json` carries `pending_launcher_update`
-    and the staged file is missing or its checksum does not match the flag's
-    `sha256` → show the existing `GuiState::Error` screen ("Launcher update
-    interrupted — please retry.") where Retry re-runs the self-update check.
-    If the staged file is still intact → clear the flag and continue
-    normally: the self-update check re-triggers on its own because the
-    installed version is still older.
+  - transient-failure screen: when the self-update branch fails, show a
+    `GuiState::UpdateFailed { version, message }` screen (heading
+    "Launcher update failed", the error message, and the note "Continuing
+    with JIPipe…"); the worker continues the JIPipe flow in the same thread,
+    so the next JIPipe message replaces this state automatically — no button,
+    no user interaction (spec requirement 5).
+  - pending-flag recovery (deterministic rule; the flag is a diagnostic and
+    cleanup trigger, not a gate): at startup, if `settings.json` carries
+    `pending_launcher_update`: staged file missing or checksum mismatch →
+    delete the staged artifact (best-effort) and clear the flag (a repeated
+    failure is then reported via the transient screen of requirement 5 on the
+    next launch, which is fine: the previous attempt's failure already
+    surfaced); staged file intact → clear the flag and continue normally: the
+    self-update check re-triggers on its own because the installed version is
+    still older.
 - **`src/config.rs`** — add `pending_launcher_update: Option<PendingLauncherUpdate>`
   (`{ version: String, staged_path: PathBuf, sha256: String }`) to
   `Config`, with `Default` compatibility for existing files.
-- **Mockup** (`src/gui.rs`) — `MockupState` gains `UpdatingLauncher`;
-  `ALL`, `label()`, `to_state()`, `from_state()` extend; the label-uniqueness
-  and round-trip tests adapt (state count 7 → 8).
+- **Mockup** (`src/gui.rs`) — `MockupState` gains `UpdatingLauncher` and
+  `UpdateFailed`; `ALL`, `label()`, `to_state()`, `from_state()` extend; the
+  label-uniqueness and round-trip tests adapt (state count 7 → 9).
 - **New dependencies (all target-gated):**
   - `sha2` (all targets)
   - `windows-sys` (windows; minimal feature set: process + `MoveFileEx`)
@@ -315,10 +326,10 @@ does not use them.)
 | No `launcherVersion` / no matching artifact in index | Skip silently; JIPipe flow proceeds. |
 | Own version unparseable by semver | Treat as "no update available"; skip silently. |
 | Target not writable (read-only location, admin-owned, mounted RO) | Skip silently; retried on every launch. |
-| Checksum mismatch (download or staged file) | `GuiState::Error` "Launcher update failed: checksum mismatch" + Retry (re-downloads) / Close. JIPipe flow reachable via Retry→Close path. |
-| Download fails (network mid-transfer) | Existing `Download failed` error screen; JIPipe flow via Retry/Close. |
-| Child killed / power loss mid-replace | Pending flag survives → next launch shows the interrupted-update error screen with Retry. |
-| Replace fails (e.g. second launcher instance holds the exe on Windows) | Pending flag remains → error screen on next launch. Documented. |
+| Checksum mismatch (download or staged file) | Transient "Launcher update failed: checksum mismatch" screen, automatically replaced by the continuing JIPipe flow; update retried on next launch. |
+| Download fails (network mid-transfer) | Transient "Launcher update failed" screen, replaced by the continuing JIPipe flow; retried next launch. |
+| Child killed / power loss mid-replace | Pending flag already cleared by the child before the replace (staged file intact) → next launch re-triggers the update normally. If the staged file is corrupt/missing, it is deleted and the flag cleared at startup. |
+| Replace fails (e.g. second launcher instance holds the exe on Windows) | Child restores the pending flag and exits non-zero; next launch: flag found, staged file intact → flag cleared, update re-triggered by the normal version check. |
 | Unsigned replaced binary | Windows SmartScreen / macOS Gatekeeper prompt on the *restarted* launcher (and on JIPipe only for genuinely new JIPipe versions). Accepted; see decision 3 and the signing follow-up. |
 
 ## Testing
@@ -339,7 +350,9 @@ does not use them.)
 
 - `UpdatingLauncher` state paints the progress bar with JIPipe colors (same
   assertions as `Downloading`).
-- Mockup round-trip includes `UpdatingLauncher` (count 8).
+- `UpdateFailed` state shows the danger-colored heading and a single Continue
+  button.
+- Mockup round-trip includes `UpdatingLauncher` and `UpdateFailed` (count 9).
 
 **CMS (Java, `mvn test`):**
 
@@ -353,8 +366,9 @@ does not use them.)
 - Build `2.0.0` binary + tag `2.1.0` (first self-updatable version) via CI →
   install `2.0.0`, run, observe: "Updating launcher to 2.1.0…" → restart →
   JIPipe flow completes. Repeat per OS/form on the native CI runners.
-- Negative: kill the child mid-replace → next launch shows the
-  interrupted-update error screen → Retry succeeds.
+- Negative: kill the child mid-replace → next launch re-runs the update
+  normally (staged file intact) or cleans up a corrupt staging dir; the JIPipe
+  flow is never blocked.
 - Negative: run from a read-only location → silent skip, JIPipe flow
   unaffected.
 
