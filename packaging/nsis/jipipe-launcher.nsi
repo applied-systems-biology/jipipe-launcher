@@ -8,7 +8,7 @@
 ;-------------------------------------------------------------------------------
 ; Constants
 !define APPNAME "JIPipe Launcher"
-!define APPVERSION "2.1.0"
+!define APPVERSION "2.1.1"
 !define COMPANYNAME "HKI Jena"
 !define APPDESCRIPTION "Launcher for JIPipe snapshots"
 !define COPYRIGHT "Copyright (c) 2024 HKI Jena"
@@ -24,12 +24,12 @@ ShowInstDetails show
 
 ;-------------------------------------------------------------------------------
 ; Version Info
-VIProductVersion "2.1.0.0"
+VIProductVersion "2.1.1.0"
 VIAddVersionKey "ProductName" "${APPNAME}"
 VIAddVersionKey "ProductVersion" "${APPVERSION}"
 VIAddVersionKey "FileDescription" "${APPDESCRIPTION}"
 VIAddVersionKey "LegalCopyright" "${COPYRIGHT}"
-VIAddVersionKey "FileVersion" "2.1.0.0"
+VIAddVersionKey "FileVersion" "2.1.1.0"
 
 ;-------------------------------------------------------------------------------
 ; Modern UI Appearance
