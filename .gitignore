@@ -12,3 +12,4 @@ jipipe-launcher-macos
 appimagetool
 JIPipe Launcher.app/
 packaging/*.exe
+.worktrees/
