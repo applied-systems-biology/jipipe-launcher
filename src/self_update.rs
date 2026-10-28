@@ -78,13 +78,16 @@ pub fn version_is_newer(installed: &str, available: &str) -> bool {
     }
 }
 
-/// A resolved, executable update: the version to reach, the path to replace
-/// and the artifact describing what to download.
+/// A resolved, executable update: the version to reach, the path to replace,
+/// the artifact describing what to download and the install form that was
+/// detected when the plan was selected (final review M4: downstream steps —
+/// staging, child spawn — must not re-detect the form).
 #[derive(Debug, Clone)]
 pub struct UpdatePlan {
     pub version: String,
     pub target: PathBuf,
     pub artifact: api::DownloadInfo,
+    pub form: InstallForm,
 }
 
 /// Outcome of plan selection.
@@ -99,14 +102,19 @@ pub enum UpdateAction {
     Proceed(UpdatePlan),
 }
 
-/// The artifact URL file-name suffix that designates each install form's
-/// launcher package (selection rule 2, case-sensitive).
-fn artifact_suffix(form: InstallForm) -> &'static str {
+/// The exact CMS `name` label that designates each install form's launcher
+/// artifact (selection rule 2, case-sensitive).
+///
+/// The labels are produced by the CMS's `launcherName()` and are stable. The
+/// download URLs are opaque `…/-/package_files/<id>/download` paths that never
+/// end with the artifact file name, so the name label is the cross-repo
+/// contract (final review C1).
+fn artifact_name(form: InstallForm) -> &'static str {
     match form {
-        InstallForm::Windows => "jipipe-launcher-win64.zip",
-        InstallForm::LinuxAppImage => "jipipe-launcher-linux-x64.AppImage",
-        InstallForm::LinuxBinary => "jipipe-launcher-linux-x64.tar.gz",
-        InstallForm::MacosBundle => "jipipe-launcher-macos.zip",
+        InstallForm::Windows => "Launcher (Windows .zip)",
+        InstallForm::LinuxAppImage => "Launcher (Linux .AppImage)",
+        InstallForm::LinuxBinary => "Launcher (Linux .tar.gz)",
+        InstallForm::MacosBundle => "Launcher (macOS .zip)",
     }
 }
 
@@ -167,9 +175,11 @@ pub fn select_plan(
         return UpdateAction::NoUpdate;
     }
 
-    // Rule 2: first download whose URL ends with the form's file name.
-    let suffix = artifact_suffix(form);
-    let artifact = match snapshot.downloads.iter().find(|d| d.url.ends_with(suffix)) {
+    // Rule 2: the first download whose CMS name label matches the form's
+    // artifact (C1: the URLs are opaque `…/-/package_files/<id>/download`
+    // paths, so only the label identifies the artifact).
+    let name = artifact_name(form);
+    let artifact = match snapshot.downloads.iter().find(|d| d.name == name) {
         Some(a) => a.clone(),
         None => return UpdateAction::NoUpdate,
     };
@@ -214,6 +224,7 @@ pub fn select_plan(
         version,
         target,
         artifact,
+        form,
     })
 }
 
@@ -221,8 +232,8 @@ pub fn select_plan(
 /// Tasks 5/7.
 ///
 /// `staged_path` is the item the apply step swaps into place: the executable
-/// / binary / AppImage file, or — for macOS — the directory containing the new
-/// `JIPipe Launcher.app` bundle. `sha256` is the verified lowercase hex digest
+/// / binary / AppImage file, or — for macOS — the new `JIPipe Launcher.app`
+/// bundle directory itself. `sha256` is the verified lowercase hex digest
 /// of the **downloaded artifact file** (the zip/AppImage/tar.gz), not of the
 /// extracted content.
 #[derive(Debug, Clone)]
@@ -244,6 +255,10 @@ fn cleanup_staging(root: &Path) {
 ///   [`std::env::temp_dir`].
 /// * `MacosBundle` → a dot-directory next to the bundle itself, so the later
 ///   directory renames cannot cross a filesystem boundary (Review Focus #3).
+///
+/// The name carries `-<version>-<pid>` (final review I3) so two concurrent
+/// launcher instances stage into different directories instead of wiping
+/// each other's in-progress updates.
 pub fn staging_root(plan: &UpdatePlan, form: InstallForm) -> PathBuf {
     match form {
         InstallForm::MacosBundle => {
@@ -252,32 +267,73 @@ pub fn staging_root(plan: &UpdatePlan, form: InstallForm) -> PathBuf {
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(std::env::temp_dir);
-            parent.join(format!(".jipipe-launcher-update-{}", plan.version))
+            parent.join(format!(
+                ".jipipe-launcher-update-{}-{}",
+                plan.version,
+                std::process::id()
+            ))
         }
         InstallForm::Windows | InstallForm::LinuxAppImage | InstallForm::LinuxBinary => {
-            std::env::temp_dir().join(format!("jipipe-launcher-update-{}", plan.version))
+            std::env::temp_dir().join(format!(
+                "jipipe-launcher-update-{}-{}",
+                plan.version,
+                std::process::id()
+            ))
         }
     }
 }
 
-/// The file-name extension (including the dot) of the artifact at `url`.
+/// The file-name extension (including the dot) of the artifact described by
+/// `artifact`.
 ///
-/// Recognises the three launcher package shapes: `.zip`, `.tar.gz` and
-/// `.AppImage`; anything else falls back to `.bin`.
-fn artifact_extension(url: &str) -> &'static str {
-    // Strip any query/fragment before looking at the tail.
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    let lower = path.to_lowercase();
-    if lower.ends_with(".tar.gz") {
+/// The extension drives both the staged artifact file name and the extraction
+/// dispatch, so it must follow the *artifact kind*, which the CMS `name`
+/// label pins (`Launcher (Linux .tar.gz)` is a tar.gz even though its URL
+/// ends in `/download`). Recognises the three launcher package shapes;
+/// anything else falls back to `.bin`.
+fn artifact_extension(artifact: &api::DownloadInfo) -> &'static str {
+    let name = artifact.name.to_lowercase();
+    if name.contains(".tar.gz") || name.contains(".tgz") {
         ".tar.gz"
-    } else if lower.ends_with(".tgz") {
-        ".tgz"
-    } else if lower.ends_with(".zip") {
-        ".zip"
-    } else if lower.ends_with(".appimage") {
+    } else if name.contains(".appimage") {
         ".AppImage"
+    } else if name.contains(".zip") {
+        ".zip"
     } else {
         ".bin"
+    }
+}
+
+/// The path under `staging` (the staging root) from which the child replaces
+/// `--target`: for `MacosBundle` the staged bundle **directory**, for every
+/// other form the staged file itself.
+///
+/// Pure path computation (final review C2): the child locates its replace
+/// source from `(staging, form)` — never from its own `current_exe()`, which
+/// for an AppImage child points into the read-only `/tmp/.mount_*/…` squashfs.
+pub fn staged_source(form: InstallForm, staging: &Path) -> PathBuf {
+    match form {
+        InstallForm::MacosBundle => staging.join("extract/JIPipe Launcher.app"),
+        InstallForm::Windows => staging.join("extract/jipipe-launcher-win64.exe"),
+        InstallForm::LinuxBinary => staging.join("extract/jipipe-launcher-linux-x64"),
+        InstallForm::LinuxAppImage => staging.join("jipipe-launcher-linux-x64.AppImage"),
+    }
+}
+
+/// The path under `staging` (the staging root) of the new binary the parent
+/// spawns as the `--self-update` child.
+///
+/// For `MacosBundle` this is the bundle's **inner binary** (which differs
+/// from [`staged_source`], the bundle directory everything else uses); for
+/// the other forms it is the same file that gets moved/renamed into place.
+/// Pure path computation, unit-tested per form.
+pub fn staged_child_image(form: InstallForm, staging: &Path) -> PathBuf {
+    match form {
+        InstallForm::MacosBundle => staging
+            .join("extract/JIPipe Launcher.app/Contents/MacOS/jipipe-launcher"),
+        InstallForm::Windows => staged_source(form, staging),
+        InstallForm::LinuxBinary => staged_source(form, staging),
+        InstallForm::LinuxAppImage => staged_source(form, staging),
     }
 }
 
@@ -340,9 +396,9 @@ pub fn verify_sha256_file(path: &Path, expected_hex: &str) -> Result<(), String>
 /// Checks that a staged update still exists and is uncorrupted.
 ///
 /// Pinned rule: when `staged_path` is a file, its SHA-256 must equal
-/// `pending.sha256`; when it is a directory (the macOS extract dir — no single
-/// file to hash), existence alone suffices. Either way, a missing path is an
-/// error. Used by `main`'s silent startup cleanup (Task 6).
+/// `pending.sha256`; when it is a directory (the macOS staged bundle — no
+/// single file to hash), existence alone suffices. Either way, a missing
+/// path is an error. Used by `main`'s silent startup cleanup (Task 6).
 pub fn verify_staged(pending: &PendingLauncherUpdate) -> Result<(), String> {
     let staged = &pending.staged_path;
     if staged.is_file() {
@@ -402,7 +458,7 @@ pub fn download_and_stage(
     mut on_progress: impl FnMut(u64, u64, f64),
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<StagedUpdate, String> {
-    let form = detect_form();
+    let form = plan.form;
     let root = staging_root(plan, form);
 
     // Best-effort removal of any leftovers from a previous attempt.
@@ -410,7 +466,14 @@ pub fn download_and_stage(
     std::fs::create_dir_all(&root)
         .map_err(|e| format!("Failed to create staging directory {:?}: {}", root, e))?;
 
-    let artifact_path = root.join(format!("artifact{}", artifact_extension(&plan.artifact.url)));
+    // For the AppImage form the artifact file IS the staged item and is named
+    // canonically so the per-form path functions ([`staged_source`],
+    // [`staged_child_image`]) resolve it the same way on every platform.
+    let artifact_path = root.join(format!(
+        "artifact{}",
+        artifact_extension(&plan.artifact)
+    ));
+    let appimage_staged_path = root.join("jipipe-launcher-linux-x64.AppImage");
 
     // 1. Download (with mirror fallback).
     if let Err(e) = download::download_with_mirror(
@@ -454,7 +517,18 @@ pub fn download_and_stage(
 
     // 4. Produce the apply-ready staged item.
     let staged_path = match form {
-        InstallForm::LinuxAppImage => artifact_path.clone(),
+        InstallForm::LinuxAppImage => {
+            // The AppImage file needs no extraction; move it to the
+            // canonical staged name (same filesystem, so a plain rename).
+            std::fs::rename(&artifact_path, &appimage_staged_path)
+                .map_err(|e| {
+                    format!(
+                        "Failed to stage AppImage {:?} to {:?}: {}",
+                        artifact_path, appimage_staged_path, e
+                    )
+                })?;
+            appimage_staged_path
+        }
         InstallForm::Windows => {
             let extract_dir = root.join("extract");
             if let Err(e) = archive::extract(&artifact_path, &extract_dir) {
@@ -469,7 +543,18 @@ pub fn download_and_stage(
                 cleanup_staging(&root);
                 return Err(e);
             }
-            extract_dir
+            // The apply item is the staged bundle directory itself (the
+            // thing [`staged_source`] resolves); it must be present in the
+            // archive.
+            let bundle = extract_dir.join("JIPipe Launcher.app");
+            if !bundle.is_dir() {
+                cleanup_staging(&root);
+                return Err(format!(
+                    "Staged bundle {:?} is missing after extraction",
+                    bundle
+                ));
+            }
+            bundle
         }
         InstallForm::LinuxBinary => {
             let extract_dir = root.join("extract");
@@ -693,7 +778,9 @@ fn apply_windows(staged: &Path, target: &Path) -> Result<(), String> {
 /// `MacosBundle`: swap the bundle directory aside, move the new one in,
 /// best-effort drop the old bundle, then clear the quarantine attribute.
 ///
-/// The staging dir lives next to the bundle (see [`staging_root`]), so both
+/// `staged` is the staged bundle **directory** itself (see
+/// [`staged_source`]) — the rename source, not an extract dir. The staging
+/// root lives next to the target bundle (see [`staging_root`]), so both
 /// renames stay on one filesystem and are therefore atomic.
 #[cfg(target_os = "macos")]
 fn apply_macos_bundle(staged: &Path, target: &Path) -> Result<(), String> {
@@ -709,7 +796,7 @@ fn apply_macos_bundle(staged: &Path, target: &Path) -> Result<(), String> {
     // A leftover `.old` from a previous attempt must not block the swap.
     let _ = std::fs::remove_dir_all(&old);
 
-    let new_bundle = staged.join("JIPipe Launcher.app");
+    let new_bundle = staged;
 
     // 1. Move the installed bundle out of the way.
     if let Err(e) = std::fs::rename(target, &old) {
@@ -722,7 +809,7 @@ fn apply_macos_bundle(staged: &Path, target: &Path) -> Result<(), String> {
     }
 
     // 2. Move the new bundle into place; undo step 1 on failure.
-    if let Err(e) = std::fs::rename(&new_bundle, target) {
+    if let Err(e) = std::fs::rename(new_bundle, target) {
         let _ = std::fs::rename(&old, target);
         return Err(format!(
             "Failed to move {:?} to {:?}: {}",
@@ -747,36 +834,25 @@ fn apply_macos_bundle(staged: &Path, target: &Path) -> Result<(), String> {
 /// Applies the staged update and returns the path of the freshly installed
 /// launcher (the thing [`relaunch`] should start).
 ///
-/// The pending-update flag is cleared (and persisted) around the apply: taken
-/// before, restored if the apply fails so the next normal launch retries the
-/// update instead of losing track of it.
+/// `source` is the staged item to move into place (see [`staged_source`]);
+/// `target` is the original path passed as `--target`. The pending-update
+/// flag is cleared (and persisted) around the apply: taken before, restored
+/// if the apply fails so the next normal launch retries the update instead
+/// of losing track of it. On macOS the staging root is removed after a
+/// successful apply (final review M2: the child, not the parent, cleans up).
 pub fn perform_update(
-    staged: &Path,
-    parent_pid: u32,
-    form: InstallForm,
-    plan: &UpdatePlan,
-) -> Result<PathBuf, String> {
-    perform_update_with_settings(&platform::config_path(), staged, parent_pid, form, plan)
-}
-
-/// [`perform_update`] with an explicit settings path.
-///
-/// Split out so tests can exercise the real wait/apply/flag-restore pipeline
-/// against a temp settings file and **never** touch the user's real
-/// `settings.json`. Production always goes through `perform_update`.
-fn perform_update_with_settings(
     settings: &Path,
-    staged: &Path,
-    parent_pid: u32,
+    source: &Path,
+    target: &Path,
     form: InstallForm,
-    plan: &UpdatePlan,
+    staging: &Path,
+    parent_pid: u32,
 ) -> Result<PathBuf, String> {
     wait_for_parent(parent_pid, Duration::from_secs(10));
 
-    let target = plan.target.clone();
-    with_pending_flag(settings, |flag| {
+    let apply_result = with_pending_flag(settings, |flag| {
         let previous = flag.take();
-        match apply(form, staged, &target) {
+        match apply(form, source, target) {
             Ok(()) => Ok(()),
             Err(e) => {
                 // Put the flag back so the next launch knows an update was
@@ -785,17 +861,40 @@ fn perform_update_with_settings(
                 Err(e)
             }
         }
-    })?;
+    });
+
+    if let Err(e) = apply_result {
+        return Err(e);
+    }
+
+    // M2: no orphan staging directory. The renames are done; the staging root
+    // can go (best-effort — a failure here must not undo a successful apply).
+    #[cfg(target_os = "macos")]
+    if form == InstallForm::MacosBundle {
+        let _ = std::fs::remove_dir_all(staging);
+    }
+
+    // On non-macOS platforms the staging root is left for the next launch's
+    // pending-flag cleanup to remove; keep the parameter referenced so the
+    // binding stays meaningful on every target.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = staging;
+    }
 
     Ok(match form {
         InstallForm::MacosBundle => target.join("Contents/MacOS/jipipe-launcher"),
-        InstallForm::Windows | InstallForm::LinuxBinary | InstallForm::LinuxAppImage => target,
+        InstallForm::Windows | InstallForm::LinuxBinary | InstallForm::LinuxAppImage => {
+            target.to_path_buf()
+        }
     })
 }
 
 /// Starts the freshly installed launcher as a detached process with all stdio
 /// nulled, mirroring [`crate::launcher::launch_in`].
 ///
+/// `new_bin` is the actual binary to start (on macOS the bundle's inner
+/// binary, computed by the caller); the args are the original launcher argv.
 /// Does **not** exit: the caller decides. Kept separate from [`run_child`] so
 /// the relaunch can be tested with a stub binary without ever starting a real
 /// launcher (Task 5 test ruling).
@@ -813,58 +912,48 @@ pub fn relaunch(new_bin: &Path, args: &[String]) -> Result<(), String> {
 /// The body of the `--self-update` child process (Task 6's `main` dispatch
 /// calls this and never returns).
 ///
-/// Resolves the install form and replace target, applies the staged update and
-/// relaunches the new binary. Failure is reported on stderr and exits non-zero;
-/// the restored pending flag means the next normal launch retries the update.
-/// **No GUI is ever created in child mode.**
-pub fn run_child(staged: &Path, parent_pid: u32, relaunch_args: &[String]) -> ! {
+/// The child **is the staged (new) binary** (final review C2): it already
+/// runs the update's code, so it replaces the original target with its own
+/// staged source — never with its `current_exe()`, which for an AppImage
+/// child points into the read-only squashfs mount. Everything is located from
+/// `--target`, `--staging` and the install form (detected on this same
+/// machine, so it agrees with the parent's `plan.form`).
+///
+/// Failure is reported on stderr and exits non-zero; the restored pending
+/// flag means the next normal launch retries the update. **No GUI is ever
+/// created in child mode.**
+pub fn run_child(
+    target: &Path,
+    staging: &Path,
+    parent_pid: u32,
+    relaunch_args: &[String],
+) -> ! {
     let form = detect_form();
-    let current_exe = std::env::current_exe().unwrap_or_default();
-    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+    let source = staged_source(form, staging);
 
-    let target = match resolve_target(form, &current_exe, appimage.as_deref()) {
-        Some(t) => t,
-        None => {
-            eprintln!(
-                "self-update: cannot resolve the update target for form {:?}",
-                form
-            );
-            std::process::exit(1);
-        }
-    };
-
-    // The version only labels diagnostics here; the apply step does not use
-    // it. The pending flag is the authoritative source, `unknown` otherwise.
-    let version = Config::load()
-        .pending_launcher_update
-        .map(|p| p.version)
-        .unwrap_or_else(|| "unknown".to_string());
-
-    let plan = UpdatePlan {
-        version,
+    if let Err(e) = perform_update(
+        &platform::config_path(),
+        &source,
         target,
-        artifact: api::DownloadInfo {
-            name: String::new(),
-            url: String::new(),
-            mirror_url: None,
-            os: String::new(),
-            sha256_url: None,
-        },
-    };
-
-    match perform_update(staged, parent_pid, form, &plan) {
-        Ok(new_bin) => {
-            if let Err(e) = relaunch(&new_bin, relaunch_args) {
-                eprintln!("self-update: {}", e);
-                std::process::exit(1);
-            }
-            std::process::exit(0);
-        }
-        Err(e) => {
-            eprintln!("self-update failed: {}", e);
-            std::process::exit(1);
-        }
+        form,
+        staging,
+        parent_pid,
+    ) {
+        eprintln!("self-update failed: {}", e);
+        std::process::exit(1);
     }
+
+    // The relaunch target is the installed binary; on macOS the `--target` is
+    // the bundle directory, so descend into the inner binary.
+    let new_bin = match form {
+        InstallForm::MacosBundle => target.join("Contents/MacOS/jipipe-launcher"),
+        _ => target.to_path_buf(),
+    };
+    if let Err(e) = relaunch(&new_bin, relaunch_args) {
+        eprintln!("self-update: {}", e);
+        std::process::exit(1);
+    }
+    std::process::exit(0);
 }
 
 #[cfg(test)]
@@ -873,48 +962,99 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    /// The exact URL file-name suffix per install form (selection rule 2).
-    enum Suffix {
+    /// The CMS `name` label and package-file download URL per artifact —
+    /// exactly what the CMS's `launcherName()` and `packageFileUrl()`
+    /// produce. The URLs are `…/-/package_files/<id>/download` and never end
+    /// with the artifact file name; that is the shape that defeated the old
+    /// URL-suffix matcher (final review C1).
+    enum Artifact {
         WinZip,
         AppImage,
         TarGz,
         MacZip,
     }
 
-    impl Suffix {
-        fn file_name(&self) -> &'static str {
+    impl Artifact {
+        fn name(&self) -> &'static str {
             match self {
-                Suffix::WinZip => "jipipe-launcher-win64.zip",
-                Suffix::AppImage => "jipipe-launcher-linux-x64.AppImage",
-                Suffix::TarGz => "jipipe-launcher-linux-x64.tar.gz",
-                Suffix::MacZip => "jipipe-launcher-macos.zip",
+                Artifact::WinZip => "Launcher (Windows .zip)",
+                Artifact::AppImage => "Launcher (Linux .AppImage)",
+                Artifact::TarGz => "Launcher (Linux .tar.gz)",
+                Artifact::MacZip => "Launcher (macOS .zip)",
             }
+        }
+
+        fn url(&self, id: u32) -> String {
+            format!(
+                "https://asb-git.hki-jena.de/RGerst/jipipe-launcher/-/package_files/{id}/download"
+            )
+        }
+
+        fn sha256_url(&self, id: u32) -> String {
+            format!(
+                "https://asb-git.hki-jena.de/RGerst/jipipe-launcher/-/package_files/{}/download",
+                id + 100
+            )
         }
     }
 
-    /// Builds a snapshot with `launcher_version = version` and one download per
-    /// `(Suffix, sha256)` pair. The URL is `https://x/<file name>` and, when
-    /// `sha256` is `Some`, `sha256_url = Some("https://x/<file name>.sha256")`.
-    fn snap(version: Option<&str>, downloads: &[(Suffix, Option<bool>)]) -> api::SnapshotInfo {
+    /// Builds a CMS-shaped snapshot: `launcher_version = version` and one
+    /// download per `(Artifact, sha256)` pair, with the CMS name label, a
+    /// `…/package_files/<id>/download` URL and (when `sha256` is `Some`) a
+    /// paired sha256 download URL.
+    fn snap(version: Option<&str>, downloads: &[(Artifact, Option<bool>)]) -> api::SnapshotInfo {
         api::SnapshotInfo {
             version: "6.0.0 (snapshot 123)".to_string(),
             release_date: None,
             launcher_version: version.map(|v| v.to_string()),
             downloads: downloads
                 .iter()
-                .map(|(suffix, sha256)| {
-                    let file_name = suffix.file_name();
+                .enumerate()
+                .map(|(i, (artifact, sha256))| {
+                    let id = 1400 + i as u32;
                     api::DownloadInfo {
-                        name: file_name.to_string(),
-                        url: format!("https://x/{}", file_name),
+                        name: artifact.name().to_string(),
+                        url: artifact.url(id),
                         mirror_url: None,
                         os: "misc".to_string(),
-                        sha256_url: sha256
-                            .map(|_| format!("https://x/{}.sha256", file_name)),
+                        sha256_url: sha256.map(|_| artifact.sha256_url(id)),
                     }
                 })
                 .collect(),
         }
+    }
+
+    /// The exact JSON a CMS (`GitLabSnapshotService` + release schema) emits
+    /// for a tagged launcher release: `…/package_files/<id>/download` URLs
+    /// (never ending with the artifact file name), `launcherName()` labels,
+    /// `launcherVersion`, and `sha256Url` paired with the sidecar file. It is
+    /// normalized through [`api::normalize`], the same path a live response
+    /// takes — this is the cross-repo seam.
+    fn cms_index_snapshot() -> api::SnapshotInfo {
+        let json = r#"{
+            "data": {
+                "version": "6.0.0 (snapshot 1998)",
+                "launcherVersion": "99.0.0",
+                "downloads": [
+                    {"os": "misc", "name": "Launcher installer (Windows .exe)",
+                     "url": "https://asb-git.hki-jena.de/RGerst/jipipe-launcher/-/package_files/1400/download"},
+                    {"os": "misc", "name": "Launcher (Windows .zip)",
+                     "url": "https://asb-git.hki-jena.de/RGerst/jipipe-launcher/-/package_files/1401/download",
+                     "sha256Url": "https://asb-git.hki-jena.de/RGerst/jipipe-launcher/-/package_files/1404/download"},
+                    {"os": "misc", "name": "Launcher (Linux .AppImage)",
+                     "url": "https://asb-git.hki-jena.de/RGerst/jipipe-launcher/-/package_files/1402/download",
+                     "sha256Url": "https://asb-git.hki-jena.de/RGerst/jipipe-launcher/-/package_files/1405/download"},
+                    {"os": "misc", "name": "Launcher (Linux .tar.gz)",
+                     "url": "https://asb-git.hki-jena.de/RGerst/jipipe-launcher/-/package_files/1403/download",
+                     "sha256Url": "https://asb-git.hki-jena.de/RGerst/jipipe-launcher/-/package_files/1406/download"},
+                    {"os": "misc", "name": "Launcher (macOS .zip)",
+                     "url": "https://asb-git.hki-jena.de/RGerst/jipipe-launcher/-/package_files/1407/download",
+                     "sha256Url": "https://asb-git.hki-jena.de/RGerst/jipipe-launcher/-/package_files/1408/download"}
+                ]
+            }
+        }"#;
+        let resp: api::ApiResponse = serde_json::from_str(json).unwrap();
+        api::normalize(resp.data.expect("test JSON carries data"))
     }
 
     /// Unique per-test scratch directory under `temp_dir()`.
@@ -955,7 +1095,7 @@ mod tests {
         let dir = scratch("no-launcher-version");
         let exe = touch(&dir, "jipipe-launcher");
         let appimage = touch(&dir, "app.AppImage");
-        let snapshot = snap(None, &[(Suffix::AppImage, Some(true))]);
+        let snapshot = snap(None, &[(Artifact::AppImage, Some(true))]);
         let action = select_plan(
             &snapshot,
             InstallForm::LinuxAppImage,
@@ -973,14 +1113,14 @@ mod tests {
         // Equal to the installed version: not newer.
         let equal = snap(
             Some(CURRENT_VERSION),
-            &[(Suffix::AppImage, Some(true))],
+            &[(Artifact::AppImage, Some(true))],
         );
         assert!(matches!(
             select_plan(&equal, InstallForm::LinuxAppImage, &exe, Some(&appimage)),
             UpdateAction::NoUpdate
         ));
         // Parseable but lower than the installed version: not newer.
-        let lower = snap(Some("0.0.1"), &[(Suffix::AppImage, Some(true))]);
+        let lower = snap(Some("0.0.1"), &[(Artifact::AppImage, Some(true))]);
         assert!(matches!(
             select_plan(&lower, InstallForm::LinuxAppImage, &exe, Some(&appimage)),
             UpdateAction::NoUpdate
@@ -992,7 +1132,7 @@ mod tests {
         let dir = scratch("proceed-appimage");
         let exe = touch(&dir, "jipipe-launcher");
         let appimage = touch(&dir, "app.AppImage");
-        let snapshot = snap(Some("99.0.0"), &[(Suffix::AppImage, Some(true))]);
+        let snapshot = snap(Some("99.0.0"), &[(Artifact::AppImage, Some(true))]);
         match select_plan(
             &snapshot,
             InstallForm::LinuxAppImage,
@@ -1002,9 +1142,14 @@ mod tests {
             UpdateAction::Proceed(plan) => {
                 assert_eq!(plan.version, "99.0.0");
                 assert_eq!(plan.target, appimage);
+                assert_eq!(
+                    plan.artifact.name,
+                    "Launcher (Linux .AppImage)",
+                    "the artifact is selected by its CMS name label"
+                );
                 assert!(
-                    plan.artifact.url.ends_with("jipipe-launcher-linux-x64.AppImage"),
-                    "unexpected artifact url: {}",
+                    plan.artifact.url.ends_with("/download"),
+                    "CMS download URLs are package-file downloads, got: {}",
                     plan.artifact.url
                 );
             }
@@ -1017,13 +1162,17 @@ mod tests {
         let dir = scratch("proceed-macos");
         let bundle = dir.join("JIPipe Launcher.app");
         let exe = touch(&bundle.join("Contents/MacOS"), "jipipe-launcher");
-        let snapshot = snap(Some("99.0.0"), &[(Suffix::MacZip, Some(true))]);
+        let snapshot = snap(Some("99.0.0"), &[(Artifact::MacZip, Some(true))]);
         match select_plan(&snapshot, InstallForm::MacosBundle, &exe, None) {
             UpdateAction::Proceed(plan) => {
                 assert_eq!(plan.target, bundle);
+                assert_eq!(
+                    plan.artifact.name, "Launcher (macOS .zip)",
+                    "the artifact is selected by its CMS name label"
+                );
                 assert!(
-                    plan.artifact.url.ends_with("jipipe-launcher-macos.zip"),
-                    "unexpected artifact url: {}",
+                    plan.artifact.url.ends_with("/download"),
+                    "CMS download URLs are package-file downloads, got: {}",
                     plan.artifact.url
                 );
             }
@@ -1037,13 +1186,17 @@ mod tests {
         // Windows → current_exe target (rule 4).
         let dir = scratch("proceed-windows");
         let exe = touch(&dir, "jipipe-launcher.exe");
-        let snapshot = snap(Some("99.0.0"), &[(Suffix::WinZip, Some(true))]);
+        let snapshot = snap(Some("99.0.0"), &[(Artifact::WinZip, Some(true))]);
         match select_plan(&snapshot, InstallForm::Windows, &exe, None) {
             UpdateAction::Proceed(plan) => {
                 assert_eq!(plan.target, exe);
+                assert_eq!(
+                    plan.artifact.name, "Launcher (Windows .zip)",
+                    "the artifact is selected by its CMS name label"
+                );
                 assert!(
-                    plan.artifact.url.ends_with("jipipe-launcher-win64.zip"),
-                    "unexpected artifact url: {}",
+                    plan.artifact.url.ends_with("/download"),
+                    "CMS download URLs are package-file downloads, got: {}",
                     plan.artifact.url
                 );
             }
@@ -1056,7 +1209,7 @@ mod tests {
         let dir = scratch("skip-sha256");
         let exe = touch(&dir, "jipipe-launcher");
         let appimage = touch(&dir, "app.AppImage");
-        let snapshot = snap(Some("99.0.0"), &[(Suffix::AppImage, None)]);
+        let snapshot = snap(Some("99.0.0"), &[(Artifact::AppImage, None)]);
         assert!(matches!(
             select_plan(&snapshot, InstallForm::LinuxAppImage, &exe, Some(&appimage)),
             UpdateAction::Skip
@@ -1067,7 +1220,7 @@ mod tests {
     fn plan_skips_appimage_without_appimage_var() {
         let dir = scratch("skip-no-appimage-var");
         let exe = touch(&dir, "jipipe-launcher");
-        let snapshot = snap(Some("99.0.0"), &[(Suffix::AppImage, Some(true))]);
+        let snapshot = snap(Some("99.0.0"), &[(Artifact::AppImage, Some(true))]);
         assert!(matches!(
             select_plan(&snapshot, InstallForm::LinuxAppImage, &exe, None),
             UpdateAction::Skip
@@ -1084,7 +1237,7 @@ mod tests {
         // Sanity: the crafted path carries the squashfs marker.
         assert!(exe.to_string_lossy().contains("/tmp/.mount_"));
         let appimage = touch(&scratch("skip-mount-appimage"), "app.AppImage");
-        let snapshot = snap(Some("99.0.0"), &[(Suffix::TarGz, Some(true))]);
+        let snapshot = snap(Some("99.0.0"), &[(Artifact::TarGz, Some(true))]);
         assert!(matches!(
             select_plan(&snapshot, InstallForm::LinuxBinary, &exe, Some(&appimage)),
             UpdateAction::Skip
@@ -1103,7 +1256,7 @@ mod tests {
         let parent = scratch("skip-not-writable");
         let target = touch(&parent, "jipipe-launcher");
         let appimage = touch(&scratch("skip-not-writable-appimage"), "app.AppImage");
-        let snapshot = snap(Some("99.0.0"), &[(Suffix::TarGz, Some(true))]);
+        let snapshot = snap(Some("99.0.0"), &[(Artifact::TarGz, Some(true))]);
 
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
         let action = select_plan(&snapshot, InstallForm::LinuxBinary, &target, Some(&appimage));
@@ -1119,7 +1272,7 @@ mod tests {
         // Not enough parents to reach a bundle root → Skip.
         let dir = scratch("skip-macos-outside");
         let exe = touch(&dir, "jipipe-launcher");
-        let snapshot = snap(Some("99.0.0"), &[(Suffix::MacZip, Some(true))]);
+        let snapshot = snap(Some("99.0.0"), &[(Artifact::MacZip, Some(true))]);
         assert!(matches!(
             select_plan(&snapshot, InstallForm::MacosBundle, &exe, None),
             UpdateAction::Skip
@@ -1183,15 +1336,16 @@ mod tests {
         let plan = UpdatePlan {
             version: "99.0.0".to_string(),
             target: PathBuf::from("/some/where/jipipe-launcher"),
+            form: InstallForm::LinuxBinary,
             artifact: api::DownloadInfo {
-                name: "jipipe-launcher-linux-x64.tar.gz".to_string(),
-                url: "https://x/jipipe-launcher-linux-x64.tar.gz".to_string(),
+                name: "Launcher (Linux .tar.gz)".to_string(),
+                url: "https://asb-git.hki-jena.de/RGerst/jipipe-launcher/-/package_files/1403/download".to_string(),
                 mirror_url: None,
                 os: "linux".to_string(),
-                sha256_url: Some("https://x/jipipe-launcher-linux-x64.tar.gz.sha256".to_string()),
+                sha256_url: Some("https://asb-git.hki-jena.de/RGerst/jipipe-launcher/-/package_files/1406/download".to_string()),
             },
         };
-        let root = staging_root(&plan, InstallForm::LinuxBinary);
+        let root = staging_root(&plan, plan.form);
         assert!(
             root.starts_with(std::env::temp_dir()),
             "expected staging root under temp_dir, got {:?}",
@@ -1200,6 +1354,14 @@ mod tests {
         assert!(
             root.to_string_lossy().contains("99.0.0"),
             "expected staging root to contain the version, got {:?}",
+            root
+        );
+        // I3: the pid suffix keeps concurrent launcher instances from
+        // clobbering each other's in-progress staging.
+        let suffix = format!("-99.0.0-{}", std::process::id());
+        assert!(
+            root.to_string_lossy().ends_with(&suffix),
+            "expected staging root to carry the -<version>-<pid> suffix, got {:?}",
             root
         );
     }
@@ -1214,25 +1376,30 @@ mod tests {
         let plan = UpdatePlan {
             version: "99.0.0".to_string(),
             target: bundle.clone(),
+            form: InstallForm::MacosBundle,
             artifact: api::DownloadInfo {
-                name: "jipipe-launcher-macos.zip".to_string(),
-                url: "https://x/jipipe-launcher-macos.zip".to_string(),
+                name: "Launcher (macOS .zip)".to_string(),
+                url: "https://asb-git.hki-jena.de/RGerst/jipipe-launcher/-/package_files/1407/download".to_string(),
                 mirror_url: None,
                 os: "macos".to_string(),
-                sha256_url: Some("https://x/jipipe-launcher-macos.zip.sha256".to_string()),
+                sha256_url: Some("https://asb-git.hki-jena.de/RGerst/jipipe-launcher/-/package_files/1408/download".to_string()),
             },
         };
-        let root = staging_root(&plan, InstallForm::MacosBundle);
+        let root = staging_root(&plan, plan.form);
         assert!(
             root.starts_with(&nesting),
             "expected staging root under the bundle parent {:?}, got {:?}",
             nesting,
             root
         );
-        assert_ne!(
-            root,
-            std::env::temp_dir().join(format!("jipipe-launcher-update-{}", plan.version)),
-            "macOS staging must not use the plain temp_dir root"
+        assert_eq!(
+            root.file_name(),
+            Some(format!(
+                ".jipipe-launcher-update-99.0.0-{}",
+                std::process::id()
+            )
+            .as_ref()),
+            "macOS staging root must be the dot-directory with version and pid"
         );
         let _ = fs::remove_dir_all(&nesting);
     }
@@ -1247,15 +1414,16 @@ mod tests {
         let plan = UpdatePlan {
             version: "99.0.0".to_string(),
             target,
+            form: InstallForm::LinuxBinary,
             artifact: api::DownloadInfo {
-                name: "jipipe-launcher-linux-x64.tar.gz".to_string(),
+                name: "Launcher (Linux .tar.gz)".to_string(),
                 url: "http://127.0.0.1:1/none.tar.gz".to_string(),
                 mirror_url: None,
                 os: "linux".to_string(),
                 sha256_url: None,
             },
         };
-        let root = staging_root(&plan, InstallForm::LinuxBinary);
+        let root = staging_root(&plan, plan.form);
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let result = download_and_stage(&plan, |_, _, _| {}, &cancel);
 
@@ -1320,8 +1488,9 @@ mod tests {
         let plan = UpdatePlan {
             version: "9.9.9".to_string(),
             target: target.clone(),
+            form: InstallForm::LinuxBinary,
             artifact: api::DownloadInfo {
-                name: "jipipe-launcher-linux-x64.tar.gz".to_string(),
+                name: "Launcher (Linux .tar.gz)".to_string(),
                 url: String::new(),
                 mirror_url: None,
                 os: "linux".to_string(),
@@ -1365,17 +1534,13 @@ mod tests {
         });
 
         let started = std::time::Instant::now();
-        let result = perform_update_with_settings(
+        let result = perform_update(
             &dir.join("settings.json"),
             &staged,
-            pid,
+            &plan.target,
             InstallForm::LinuxBinary,
-            // A plan whose target is the file we replace, not the test's own
-            // settings or the real launcher.
-            &UpdatePlan {
-                target: plan.target.clone(),
-                ..plan.clone()
-            },
+            &dir.join("staging-root"),
+            pid,
         );
         let _ = reaper.join();
         let elapsed = started.elapsed();
@@ -1470,6 +1635,7 @@ mod tests {
         let plan = UpdatePlan {
             version: "9.9.9".to_string(),
             target: dir.join("target-is-a-dir"),
+            form: InstallForm::LinuxBinary,
             artifact: api::DownloadInfo {
                 name: String::new(),
                 url: String::new(),
@@ -1485,12 +1651,13 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
 
-        let err = perform_update_with_settings(
+        let err = perform_update(
             &dir.join("settings.json"),
             &staged,
-            pid,
+            &plan.target,
             InstallForm::LinuxBinary,
-            &plan,
+            &dir.join("staging-root"),
+            pid,
         )
         .expect_err("copying a file over a directory must fail");
         assert!(!err.is_empty());
@@ -1602,5 +1769,178 @@ mod tests {
         assert!(verify_staged(&dir_pending).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- Final review C1: cross-repo seam (CMS JSON shape → plan) ---------
+
+    /// The one test that would have caught C1: a REALISTIC CMS-shaped index
+    /// (deserialized from JSON exactly as the CMS emits it, with
+    /// `…/-/package_files/<id>/download` URLs that do **not** end with the
+    /// artifact file name) must select the right artifact for every form by
+    /// the CMS `name` label.
+    #[test]
+    fn cross_repo_select_plan_by_cms_name_label() {
+        let dir = scratch("cross-repo-select");
+
+        let exe = touch(&dir, "jipipe-launcher");
+        let exe_win = touch(&dir, "jipipe-launcher.exe");
+        let appimage = touch(&dir, "app.AppImage");
+        let mac_bundle = dir.join("JIPipe Launcher.app");
+        let mac_exe = touch(&mac_bundle.join("Contents/MacOS"), "jipipe-launcher");
+
+        let snapshot = cms_index_snapshot();
+        // Sanity: the fixture really is CMS-shaped — no URL ends with the
+        // artifact file name (that is what the old suffix matcher relied on).
+        for d in &snapshot.downloads {
+            assert!(
+                d.url.ends_with("/download"),
+                "fixture must use package-file download URLs, got: {}",
+                d.url
+            );
+        }
+
+        // LinuxBinary (tar.gz)
+        match select_plan(&snapshot, InstallForm::LinuxBinary, &exe, Some(&appimage)) {
+            UpdateAction::Proceed(plan) => {
+                assert_eq!(plan.version, "99.0.0");
+                assert_eq!(plan.target, exe);
+                assert_eq!(plan.form, InstallForm::LinuxBinary);
+                assert_eq!(
+                    plan.artifact.url,
+                    "https://asb-git.hki-jena.de/RGerst/jipipe-launcher/-/package_files/1403/download"
+                );
+            }
+            other => panic!("LinuxBinary: expected Proceed, got {:?}", other),
+        }
+
+        // LinuxAppImage
+        match select_plan(&snapshot, InstallForm::LinuxAppImage, &exe, Some(&appimage)) {
+            UpdateAction::Proceed(plan) => {
+                assert_eq!(plan.target, appimage);
+                assert_eq!(plan.artifact.url,
+                    "https://asb-git.hki-jena.de/RGerst/jipipe-launcher/-/package_files/1402/download");
+            }
+            other => panic!("LinuxAppImage: expected Proceed, got {:?}", other),
+        }
+
+        // Windows
+        match select_plan(&snapshot, InstallForm::Windows, &exe_win, None) {
+            UpdateAction::Proceed(plan) => {
+                assert_eq!(plan.target, exe_win);
+                assert_eq!(plan.artifact.url,
+                    "https://asb-git.hki-jena.de/RGerst/jipipe-launcher/-/package_files/1401/download");
+            }
+            other => panic!("Windows: expected Proceed, got {:?}", other),
+        }
+
+        // MacosBundle
+        match select_plan(&snapshot, InstallForm::MacosBundle, &mac_exe, None) {
+            UpdateAction::Proceed(plan) => {
+                assert_eq!(plan.target, mac_bundle);
+                assert_eq!(plan.artifact.url,
+                    "https://asb-git.hki-jena.de/RGerst/jipipe-launcher/-/package_files/1407/download");
+            }
+            other => panic!("MacosBundle: expected Proceed, got {:?}", other),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&mac_bundle);
+    }
+
+    /// A wrong or missing CMS name label → `NoUpdate` (the old suffix matcher
+    /// failed like this for *every* CMS-shaped URL).
+    #[test]
+    fn select_plan_no_update_for_wrong_or_missing_name() {
+        let dir = scratch("select-wrong-name");
+        let exe = touch(&dir, "jipipe-launcher");
+        let appimage = touch(&dir, "app.AppImage");
+
+        // The AppImage artifact is missing from the index entirely.
+        let without_appimage = snap(
+            Some("99.0.0"),
+            &[(Artifact::WinZip, Some(true)), (Artifact::MacZip, Some(true))],
+        );
+        assert!(matches!(
+            select_plan(
+                &without_appimage,
+                InstallForm::LinuxAppImage,
+                &exe,
+                Some(&appimage)
+            ),
+            UpdateAction::NoUpdate
+        ));
+
+        // A near-miss label must not match (exact, case-sensitive).
+        let wrong_label = snap(Some("99.0.0"), &[(Artifact::AppImage, Some(true))])
+            .downloads
+            .iter()
+            .map(|d| {
+                let mut d = d.clone();
+                if d.name == "Launcher (Linux .AppImage)" {
+                    d.name = "launcher (linux .appimage)".to_string();
+                }
+                d
+            })
+            .collect::<Vec<_>>();
+        let wrong_label_snapshot = api::SnapshotInfo {
+            downloads: wrong_label,
+            ..snap(Some("99.0.0"), &[(Artifact::AppImage, Some(true))])
+        };
+        assert!(matches!(
+            select_plan(
+                &wrong_label_snapshot,
+                InstallForm::LinuxAppImage,
+                &exe,
+                Some(&appimage)
+            ),
+            UpdateAction::NoUpdate
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The per-form staged paths are pure (staging, form) computations
+    /// (final review C2/I2). These pin the exact table the worker, child and
+    /// tests all agree on.
+    #[test]
+    fn staged_source_and_child_image_per_form() {
+        let staging = Path::new("/tmp/jipipe-launcher-update-99.0.0-123");
+
+        assert_eq!(
+            staged_source(InstallForm::Windows, staging),
+            staging.join("extract/jipipe-launcher-win64.exe")
+        );
+        assert_eq!(
+            staged_source(InstallForm::LinuxBinary, staging),
+            staging.join("extract/jipipe-launcher-linux-x64")
+        );
+        assert_eq!(
+            staged_source(InstallForm::LinuxAppImage, staging),
+            staging.join("jipipe-launcher-linux-x64.AppImage")
+        );
+        assert_eq!(
+            staged_source(InstallForm::MacosBundle, staging),
+            staging.join("extract/JIPipe Launcher.app"),
+            "the macOS replace source is the bundle DIRECTORY"
+        );
+
+        // Windows / Linux: the child image IS the replace source.
+        assert_eq!(
+            staged_child_image(InstallForm::Windows, staging),
+            staged_source(InstallForm::Windows, staging)
+        );
+        assert_eq!(
+            staged_child_image(InstallForm::LinuxBinary, staging),
+            staged_source(InstallForm::LinuxBinary, staging)
+        );
+        assert_eq!(
+            staged_child_image(InstallForm::LinuxAppImage, staging),
+            staged_source(InstallForm::LinuxAppImage, staging)
+        );
+        // macOS: the child runs the inner bundle binary, NOT the bundle dir.
+        assert_eq!(
+            staged_child_image(InstallForm::MacosBundle, staging),
+            staging.join("extract/JIPipe Launcher.app/Contents/MacOS/jipipe-launcher")
+        );
     }
 }

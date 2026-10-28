@@ -48,6 +48,41 @@ pub struct DownloadInfo {
     pub sha256_url: Option<String>,
 }
 
+/// Normalizes a raw [`ReleaseData`] into the launcher-facing
+/// [`SnapshotInfo`]: a missing `version` becomes `"unknown"`, downloads
+/// without a `url` are dropped, and missing `name`/`os` fall back to
+/// `"Download"`/`"misc"`.
+///
+/// Split out from [`fetch_latest_snapshot`] so tests can deserialize a
+/// CMS-shaped JSON body and run it through the exact same normalization a
+/// live response takes (the cross-repo seam).
+pub fn normalize(data: ReleaseData) -> SnapshotInfo {
+    let version = data
+        .version
+        .unwrap_or_else(|| "unknown".to_string());
+    let downloads: Vec<DownloadInfo> = data
+        .downloads
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|d| {
+            let url = d.url?;
+            Some(DownloadInfo {
+                name: d.name.unwrap_or_else(|| "Download".to_string()),
+                url,
+                mirror_url: d.mirror_url,
+                os: d.os.unwrap_or_else(|| "misc".to_string()),
+                sha256_url: d.sha256_url,
+            })
+        })
+        .collect();
+    SnapshotInfo {
+        version,
+        downloads,
+        release_date: data.release_date,
+        launcher_version: data.launcher_version,
+    }
+}
+
 pub fn fetch_latest_snapshot(api_base_url: &str) -> Result<SnapshotInfo, String> {
     let url = format!("{}/api/snapshots/latest", api_base_url.trim_end_matches('/'));
     let client = reqwest::blocking::Client::builder()
@@ -67,30 +102,7 @@ pub fn fetch_latest_snapshot(api_base_url: &str) -> Result<SnapshotInfo, String>
     let data = api_resp
         .data
         .ok_or("API response missing 'data' field")?;
-    let version = data
-        .version
-        .unwrap_or_else(|| "unknown".to_string());
-    let downloads: Vec<DownloadInfo> = data
-        .downloads
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|d| {
-            let url = d.url?;
-            Some(DownloadInfo {
-                name: d.name.unwrap_or_else(|| "Download".to_string()),
-                url,
-                mirror_url: d.mirror_url,
-                os: d.os.unwrap_or_else(|| "misc".to_string()),
-                sha256_url: d.sha256_url,
-            })
-        })
-        .collect();
-    Ok(SnapshotInfo {
-        version,
-        downloads,
-        release_date: data.release_date,
-        launcher_version: data.launcher_version,
-    })
+    Ok(normalize(data))
 }
 
 pub fn select_platform_download(downloads: &[DownloadInfo]) -> Option<&DownloadInfo> {

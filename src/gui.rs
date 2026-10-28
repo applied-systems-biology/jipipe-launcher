@@ -733,6 +733,33 @@ fn send_progress(tx: &Sender<ProgressMessage>, ctx: &egui::Context, msg: Progres
     ctx.request_repaint();
 }
 
+/// Runs the whole launcher self-update check block, guarding it against
+/// panics (final review M5).
+///
+/// Spec requirement 5: a launcher-update failure — *including a bug that
+/// panics inside the update code* — must never freeze the "Updating
+/// launcher…" screen or block the JIPipe flow. Any panic is converted into
+/// the transient [`ProgressMessage::UpdateFailed`] screen, after which the
+/// worker continues the JIPipe flow in the same thread.
+fn run_self_update_check_guarded(
+    tx: &Sender<ProgressMessage>,
+    ctx: &egui::Context,
+    f: impl FnOnce(&Sender<ProgressMessage>, &egui::Context),
+) {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    match catch_unwind(AssertUnwindSafe(|| f(tx, ctx))) {
+        Ok(()) => {}
+        Err(_) => send_progress(
+            tx,
+            ctx,
+            ProgressMessage::UpdateFailed(
+                "Launcher update failed: internal error".to_string(),
+            ),
+        ),
+    }
+}
+
 fn spawn_worker(
     tx: Sender<ProgressMessage>,
     ctx: egui::Context,
@@ -744,28 +771,41 @@ fn spawn_worker(
 
         match api::fetch_latest_snapshot(&config.api_base_url) {
             Ok(snapshot) => {
-                // Launcher self-update check (reuses this same API response). On any
-                // failure, send the transient UpdateFailed message and CONTINUE with the
-                // JIPipe flow below in this same thread — a launcher-update failure never
-                // blocks the launch (spec requirement 5). The JIPipe flow's first message
+                // Launcher self-update check (reuses this same API response).
+                // On any failure — including a panic, which
+                // `run_self_update_check_guarded` converts into the transient
+                // screen (final review M5) — send the transient UpdateFailed
+                // message and CONTINUE with the JIPipe flow below in this same
+                // thread: a launcher-update failure never blocks the launch
+                // (spec requirement 5). The JIPipe flow's first message
                 // replaces the UpdateFailed screen.
-                let form = self_update::detect_form();
-                let current_exe = std::env::current_exe().unwrap_or_default();
-                let appimage = std::env::var_os("APPIMAGE").map(std::path::PathBuf::from);
-                if let self_update::UpdateAction::Proceed(plan) =
-                    self_update::select_plan(&snapshot, form, &current_exe, appimage.as_deref())
-                {
+                // The guard closure only borrows: the JIPipe flow below keeps
+                // using the originals.
+                run_self_update_check_guarded(&tx, &ctx, |tx, ctx| {
+                    let form = self_update::detect_form();
+                    let current_exe = std::env::current_exe().unwrap_or_default();
+                    let appimage = std::env::var_os("APPIMAGE").map(std::path::PathBuf::from);
+                    let plan =
+                        match self_update::select_plan(
+                            &snapshot,
+                            form,
+                            &current_exe,
+                            appimage.as_deref(),
+                        ) {
+                            self_update::UpdateAction::Proceed(plan) => plan,
+                            _ => return,
+                        };
                     send_progress(
-                        &tx,
-                        &ctx,
+                        tx,
+                        ctx,
                         ProgressMessage::UpdatingLauncher(plan.version.clone()),
                     );
                     let update_failed = match self_update::download_and_stage(
                         &plan,
                         |downloaded, total, speed_bps| {
                             send_progress(
-                                &tx,
-                                &ctx,
+                                tx,
+                                ctx,
                                 ProgressMessage::DownloadProgress(DownloadProgress {
                                     downloaded,
                                     total,
@@ -783,17 +823,58 @@ fn spawn_worker(
                                 sha256: staged.sha256.clone(),
                             });
                             let _ = cfg.save();
+
+                            // The child IS the staged (new) binary (final
+                            // review C2): spawning `current_exe()` would make
+                            // it a second lock-holder of the very file it has
+                            // to replace (Windows) and race the FUSE unmount
+                            // (AppImage).
+                            let form = staged.plan.form;
+                            let staging = self_update::staging_root(&staged.plan, form);
+                            let child_image = self_update::staged_child_image(form, &staging);
+
+                            // Unix: a freshly extracted/downloaded file may
+                            // lack +x — the parent must make it spawnable.
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ = std::fs::set_permissions(
+                                    &child_image,
+                                    std::fs::Permissions::from_mode(0o755),
+                                );
+                            }
+
+                            // macOS: best-effort strip the quarantine flag
+                            // from the staged bundle and its inner binary —
+                            // removes one Gatekeeper prompt per update.
+                            #[cfg(target_os = "macos")]
+                            {
+                                if form == self_update::InstallForm::MacosBundle {
+                                    let bundle = self_update::staged_source(form, &staging);
+                                    let _ = xattr::remove(&bundle, "com.apple.quarantine");
+                                    let _ = xattr::remove(
+                                        &bundle.join("Contents/MacOS/jipipe-launcher"),
+                                        "com.apple.quarantine",
+                                    );
+                                }
+                            }
+
+                            let target = staged.plan.target.clone();
                             let relaunch_args: Vec<String> = std::env::args().skip(1).collect();
-                            match std::process::Command::new(
-                                std::env::current_exe().ok().unwrap_or_default(),
-                            )
-                            .arg("--self-update")
-                            .arg(&staged.staged_path)
-                            .arg("--parent")
-                            .arg(std::process::id().to_string())
-                            .arg("--relaunch")
-                            .args(&relaunch_args)
-                            .spawn()
+                            match std::process::Command::new(&child_image)
+                                .arg("--self-update")
+                                .arg("--target")
+                                .arg(&target)
+                                .arg("--staging")
+                                .arg(&staging)
+                                .arg("--parent")
+                                .arg(std::process::id().to_string())
+                                .arg("--relaunch")
+                                .args(&relaunch_args)
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .spawn()
                             {
                                 Ok(_) => std::process::exit(0),
                                 Err(e) => Some(format!("Failed to start launcher update: {}", e)),
@@ -802,9 +883,9 @@ fn spawn_worker(
                         Err(e) => Some(format!("Launcher update failed: {}", e)),
                     };
                     if let Some(err) = update_failed {
-                        send_progress(&tx, &ctx, ProgressMessage::UpdateFailed(err));
+                        send_progress(tx, ctx, ProgressMessage::UpdateFailed(err));
                     }
-                }
+                });
 
                 let needs_update = config
                     .installed_version
@@ -1495,6 +1576,35 @@ mod tests {
             .unwrap();
         app.poll_messages(&ctx);
         assert!(matches!(app.state, GuiState::UpToDate(_)));
+    }
+
+    /// M5: a panic inside the self-update check block must surface as the
+    /// transient UpdateFailed screen and must NOT propagate — the worker
+    /// continues the JIPipe flow after the guard returns.
+    #[test]
+    fn guarded_self_update_panic_yields_update_failed_and_continues() {
+        let (tx, rx) = mpsc::channel();
+        let ctx = egui::Context::default();
+
+        // The closure panics — exactly what a bug in the update code would
+        // do. If the guard let the panic propagate, this test would panic
+        // and fail right here.
+        run_self_update_check_guarded(&tx, &ctx, |_, _| panic!("boom inside self-update"));
+
+        // The UI state machine must show the transient internal-error screen.
+        let (mut app, _tx2) = LauncherApp::new_with_channel_for_testing(GuiState::Checking);
+        app.rx = rx;
+        app.poll_messages(&ctx);
+        assert!(
+            matches!(&app.state, GuiState::UpdateFailed(m) if m == "Launcher update failed: internal error"),
+            "the panic must be shown on the UpdateFailed screen, got: {:?}",
+            app.state
+        );
+
+        // A non-panicking block passes through silently (no message).
+        let (tx3, rx3) = mpsc::channel();
+        run_self_update_check_guarded(&tx3, &ctx, |_, _| {});
+        assert!(rx3.try_recv().is_err(), "no message for a clean block");
     }
 }
 

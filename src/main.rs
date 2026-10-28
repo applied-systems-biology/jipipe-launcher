@@ -22,8 +22,11 @@ fn main() {
 
     // Child mode: run the self-update and exit. This must happen before any
     // config or GUI work — a `--self-update` child never opens a window.
-    if let Some((staged, parent, relaunch)) = parse_self_update(&args) {
-        self_update::run_child(&staged, parent, &relaunch); // -> !
+    // The child IS the staged (new) binary; it receives the original target,
+    // the staging root, the parent pid and the relaunch argv (final review
+    // C2).
+    if let Some(args) = parse_self_update(&args) {
+        self_update::run_child(&args.target, &args.staging, args.parent, &args.relaunch); // -> !
     }
 
     let mode = detect_mode(&args);
@@ -121,29 +124,60 @@ fn detect_mockup(args: &[String]) -> bool {
     args.iter().any(|a| a == "--mockup")
 }
 
+/// The parsed `--self-update` child-mode invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelfUpdateArgs {
+    /// The original launcher path the child replaces (`--target`).
+    target: PathBuf,
+    /// The staging root the parent created (`--staging`); the child's own
+    /// image and its replace source live under it.
+    staging: PathBuf,
+    /// The parent launcher's pid; the child waits for it to die before
+    /// replacing (`--parent`).
+    parent: u32,
+    /// The original launcher argv (after the program name) to relaunch with.
+    relaunch: Vec<String>,
+}
+
 /// Parses the `--self-update` child-mode invocation:
 ///
-/// `jipipe-launcher --self-update <staged-path> --parent <pid> --relaunch <original args…>`
+/// `<staged binary> --self-update --target <original path> --staging <staging root> --parent <pid> --relaunch <original args…>`
 ///
-/// Returns `Some((staged, parent, relaunch))` only when all three markers are
-/// present and well-formed: `--self-update` must be followed by the staged
-/// path, `--parent` by a numeric pid, and `--relaunch` consumes **all**
-/// remaining args as the relaunch argv (possibly zero). Any missing marker,
-/// dangling value or non-numeric pid → `None`, in which case the process
-/// proceeds with normal startup. The relaunch argv is never filtered — it is
-/// passed to the new launcher verbatim, which is why `--relaunch` is always
-/// the last marker on the child's command line.
-fn parse_self_update(args: &[String]) -> Option<(PathBuf, u32, Vec<String>)> {
-    let mut staged: Option<PathBuf> = None;
+/// Returns `Some(SelfUpdateArgs)` only when all markers are present and
+/// well-formed: `--target` and `--staging` each must be followed by a value,
+/// `--parent` by a numeric pid, and `--relaunch` consumes **all** remaining
+/// args as the relaunch argv (possibly zero — a marker after `--relaunch` is
+/// data, not a flag). Any missing marker, dangling value or non-numeric pid →
+/// `None`, in which case the process proceeds with normal startup. The
+/// relaunch argv is never filtered — it is passed to the new launcher
+/// verbatim, which is why `--relaunch` is always the last marker on the
+/// child's command line.
+fn parse_self_update(args: &[String]) -> Option<SelfUpdateArgs> {
+    let mut has_self_update = false;
+    let mut target: Option<PathBuf> = None;
+    let mut staging: Option<PathBuf> = None;
     let mut parent: Option<u32> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--self-update" => staged = args.get(i + 1).map(PathBuf::from),
+            "--self-update" => has_self_update = true,
+            "--target" => target = args.get(i + 1).map(PathBuf::from),
+            "--staging" => staging = args.get(i + 1).map(PathBuf::from),
             "--parent" => parent = args.get(i + 1)?.parse::<u32>().ok(),
             "--relaunch" => {
+                if !has_self_update {
+                    return None;
+                }
+                let target = target?;
+                let staging = staging?;
+                let parent = parent?;
                 let relaunch = args[i + 1..].to_vec();
-                return Some((staged?, parent?, relaunch));
+                return Some(SelfUpdateArgs {
+                    target,
+                    staging,
+                    parent,
+                    relaunch,
+                });
             }
             _ => {}
         }
@@ -189,11 +223,16 @@ mod tests {
     fn parse_self_update_args() {
         use std::path::PathBuf;
 
-        // Full valid args → Some((staged, pid, relaunch)).
+        // Full valid args → Some with all fields (final review C2 shape:
+        // the child IS the staged binary, so there is no positional staged
+        // path — `--target` is the ORIGINAL launcher path).
         let full: Vec<String> = vec![
             "jipipe-launcher".to_string(),
             "--self-update".to_string(),
-            "/staged/bin".to_string(),
+            "--target".to_string(),
+            "/opt/launcher/jipipe-launcher".to_string(),
+            "--staging".to_string(),
+            "/tmp/jipipe-launcher-update-2.1.0-1".to_string(),
             "--parent".to_string(),
             "1234".to_string(),
             "--relaunch".to_string(),
@@ -202,70 +241,133 @@ mod tests {
         ];
         assert_eq!(
             parse_self_update(&full),
-            Some((
-                PathBuf::from("/staged/bin"),
-                1234,
-                vec!["--mode".to_string(), "jipipe".to_string()]
-            ))
+            Some(SelfUpdateArgs {
+                target: PathBuf::from("/opt/launcher/jipipe-launcher"),
+                staging: PathBuf::from("/tmp/jipipe-launcher-update-2.1.0-1"),
+                parent: 1234,
+                relaunch: vec!["--mode".to_string(), "jipipe".to_string()],
+            })
         );
 
         // `--relaunch` with zero following args → Some with an empty vec.
         let zero: Vec<String> = vec![
-            "jipipe-launcher".to_string(),
             "--self-update".to_string(),
-            "/staged/bin".to_string(),
+            "--target".to_string(),
+            "/t".to_string(),
+            "--staging".to_string(),
+            "/s".to_string(),
             "--parent".to_string(),
             "7".to_string(),
             "--relaunch".to_string(),
         ];
         assert_eq!(
             parse_self_update(&zero),
-            Some((PathBuf::from("/staged/bin"), 7, Vec::new()))
+            Some(SelfUpdateArgs {
+                target: PathBuf::from("/t"),
+                staging: PathBuf::from("/s"),
+                parent: 7,
+                relaunch: Vec::new(),
+            })
         );
 
-        // `--relaunch` must be the last marker: everything after it is
-        // relaunch argv, so a `--self-update` following `--relaunch` is data,
-        // not a marker.
+        // A marker after `--relaunch` is data, not a flag: everything after
+        // `--relaunch` (including another `--self-update`) is relaunch argv.
         let after_relaunch: Vec<String> = vec![
+            "--self-update".to_string(),
+            "--target".to_string(),
+            "/t".to_string(),
+            "--staging".to_string(),
+            "/s".to_string(),
             "--parent".to_string(),
             "9".to_string(),
             "--relaunch".to_string(),
             "--self-update".to_string(),
-            "/staged/bin".to_string(),
+            "--mode".to_string(),
+            "imagej".to_string(),
         ];
-        assert_eq!(parse_self_update(&after_relaunch), None);
+        assert_eq!(
+            parse_self_update(&after_relaunch),
+            Some(SelfUpdateArgs {
+                target: PathBuf::from("/t"),
+                staging: PathBuf::from("/s"),
+                parent: 9,
+                relaunch: vec![
+                    "--self-update".to_string(),
+                    "--mode".to_string(),
+                    "imagej".to_string(),
+                ],
+            })
+        );
 
-        // Missing any of the three markers → None.
-        let no_self_update: Vec<String> =
-            vec!["--parent".to_string(), "7".to_string(), "--relaunch".to_string()];
+        // Missing any of the markers → None.
+        let no_self_update: Vec<String> = vec![
+            "--target".to_string(),
+            "/t".to_string(),
+            "--staging".to_string(),
+            "/s".to_string(),
+            "--parent".to_string(),
+            "7".to_string(),
+            "--relaunch".to_string(),
+        ];
         assert_eq!(parse_self_update(&no_self_update), None);
+        let no_target: Vec<String> = vec![
+            "--self-update".to_string(),
+            "--staging".to_string(),
+            "/s".to_string(),
+            "--parent".to_string(),
+            "7".to_string(),
+            "--relaunch".to_string(),
+        ];
+        assert_eq!(parse_self_update(&no_target), None);
+        let no_staging: Vec<String> = vec![
+            "--self-update".to_string(),
+            "--target".to_string(),
+            "/t".to_string(),
+            "--parent".to_string(),
+            "7".to_string(),
+            "--relaunch".to_string(),
+        ];
+        assert_eq!(parse_self_update(&no_staging), None);
         let no_parent: Vec<String> = vec![
             "--self-update".to_string(),
-            "/staged/bin".to_string(),
+            "--target".to_string(),
+            "/t".to_string(),
+            "--staging".to_string(),
+            "/s".to_string(),
             "--relaunch".to_string(),
         ];
         assert_eq!(parse_self_update(&no_parent), None);
         let no_relaunch: Vec<String> = vec![
             "--self-update".to_string(),
-            "/staged/bin".to_string(),
+            "--target".to_string(),
+            "/t".to_string(),
+            "--staging".to_string(),
+            "/s".to_string(),
             "--parent".to_string(),
             "7".to_string(),
         ];
         assert_eq!(parse_self_update(&no_relaunch), None);
 
-        // A `--self-update` at the end of the args has no staged path → None.
+        // Dangling value: `--target` appears (after `--relaunch`, i.e. as
+        // data) but no value ever follows the real markers → None.
         assert_eq!(
             parse_self_update(&[
+                "--self-update".to_string(),
+                "--staging".to_string(),
+                "/s".to_string(),
                 "--parent".to_string(),
                 "7".to_string(),
                 "--relaunch".to_string(),
-                "--self-update".to_string()
+                "--target".to_string()
             ]),
             None
         );
         let bad_pid: Vec<String> = vec![
             "--self-update".to_string(),
-            "/staged/bin".to_string(),
+            "--target".to_string(),
+            "/t".to_string(),
+            "--staging".to_string(),
+            "/s".to_string(),
             "--parent".to_string(),
             "not-a-number".to_string(),
             "--relaunch".to_string(),
