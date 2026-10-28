@@ -621,7 +621,7 @@ fn process_is_alive(pid: u32) -> bool {
         // A zero handle means the process is already gone (or inaccessible —
         // treat both as "not waiting any longer").
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle == 0 {
+        if handle.is_null() {
             return false;
         }
         let mut code: u32 = 0;
