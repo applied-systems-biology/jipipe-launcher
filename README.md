@@ -20,8 +20,22 @@ See the LICENSE file provided with the code for the full license.
 The JIPipe Launcher is a native desktop application written in Rust that:
 
 1. Queries the JIPipe CMS website REST API for the latest snapshot version
-2. Downloads and extracts the platform-appropriate JIPipe package
-3. Launches JIPipe (or ImageJ/Fiji) via the Jaunch executable
+2. Asks before updating: when a newer JIPipe version is available (and one is
+   already installed), it shows an update prompt with the current and available
+   versions, a changelog link (when the CMS provides one), and an
+   "Automatically update JIPipe" checkbox. With auto-update on (the default),
+   the update starts after a 5-second countdown that can be cancelled;
+   unchecking the box disables the countdown until the update is started
+   manually. The very first install (nothing installed yet) runs without the
+   prompt
+3. Downloads and extracts the platform-appropriate JIPipe package
+4. Launches JIPipe (or ImageJ/Fiji) via the Jaunch executable
+
+The launcher also updates itself automatically in the background (small
+download + replace; it never blocks the JIPipe flow).
+
+The UI follows JIPipe's desktop design language (light/dark, following the
+system theme).
 
 The launcher operates in two modes:
 - **JIPipe mode** (default): Launches JIPipe
