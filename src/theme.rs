@@ -88,18 +88,11 @@ pub const FONT_NORMAL: f32 = 12.0;
 pub const FONT_SMALL: f32 = 11.0;
 /// JIPipe style `font-size-huge`, used for headings.
 pub const FONT_HUGE: f32 = 16.0;
-/// Size of the launcher's brand wordmark ("JIPipe") in the header. The
-/// figcraft token ramp caps at huge 16, but the wordmark is a brand asset:
-/// the mockups render it at ≈ 0.7× the 100 px logo, hence 64.
-pub const FONT_WORDMARK: f32 = 64.0;
 
 /// The JIPipe product name as shown in the UI. Work item #6 runs the
 /// launcher on the snapshot channel under the standard name; work item #3
 /// flips this to the release-channel naming (e.g. "JIPipe Volvox").
 pub const PRODUCT_NAME: &str = "JIPipe";
-/// Optional product variant rendered as a small subscript under the
-/// wordmark. `None` until work item #3 introduces the release channels.
-pub const PRODUCT_VARIANT: Option<&str> = None;
 
 /// Java's `Color.darker()` (`JIPipeDesktopRoundedButtonUI` hover/pressed
 /// derivation): every channel multiplied by 0.7, truncated toward zero.
@@ -322,34 +315,68 @@ pub fn apply(ctx: &egui::Context, brightness: Brightness) {
     });
 }
 
-/// Decode the bundled JIPipe v3 logo (512x512 PNG, the standard brand logo)
-/// to unmultiplied RGBA bytes plus its dimensions.
-fn decode_logo() -> Result<(Vec<u8>, u32, u32), image::ImageError> {
-    let rgba = image::load_from_memory(include_bytes!("../packaging/logos/jipipe-512-v3.png"))?
-        .to_rgba8();
+/// Decode a bundled PNG to unmultiplied RGBA bytes plus its dimensions.
+fn decode_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), image::ImageError> {
+    let rgba = image::load_from_memory(bytes)?.to_rgba8();
     let (w, h) = (rgba.width(), rgba.height());
     Ok((rgba.into_raw(), w, h))
 }
 
-/// The Volvox logo variant, bundled ahead of work item #3 (user decision,
-/// work item #6): when #3 switches the product branding, this asset swaps in
-/// via `PRODUCT_VARIANT`/branding code. Kept referenced by a test so the
-/// later swap stays an asset change; `allow(dead_code)` because no
-/// production code reads it until #3.
-#[allow(dead_code)]
-pub const VOLVOX_LOGO_PNG: &[u8] = include_bytes!("../packaging/logos/jipipe-512-v3-volvox.png");
+/// The header lockup for the light theme (the supplied `jipipe-v3.png`;
+/// 1024x291, wordmark baked into the PNG).
+pub const HEADER_LOGO_LIGHT_PNG: &[u8] = include_bytes!("../packaging/logos/jipipe-v3.png");
 
-/// The logo as an in-memory image for display inside the app (e.g. the
-/// header above the title).
-pub fn load_logo() -> Result<egui::ColorImage, image::ImageError> {
-    let (rgba, w, h) = decode_logo()?;
-    Ok(egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba))
+/// The header lockup for the dark theme (the supplied `jipipe-v3-dark.png`;
+/// 923x253 — the dark rendition has slightly different proportions, so each
+/// tone is drawn at its own native aspect).
+pub const HEADER_LOGO_DARK_PNG: &[u8] = include_bytes!("../packaging/logos/jipipe-v3-dark.png");
+
+/// The Volvox header lockup for the light theme, bundled ahead of work item
+/// #3 (user decision, work item #6): #3 swaps the header asset to this —
+/// an asset change only, no code. `allow(dead_code)` until then.
+#[allow(dead_code)]
+pub const HEADER_LOGO_VOLVOX_LIGHT_PNG: &[u8] =
+    include_bytes!("../packaging/logos/jipipe-v3-volvox-svg.png");
+
+/// The Volvox header lockup for the dark theme (see
+/// [`HEADER_LOGO_VOLVOX_LIGHT_PNG`]).
+#[allow(dead_code)]
+pub const HEADER_LOGO_VOLVOX_DARK_PNG: &[u8] =
+    include_bytes!("../packaging/logos/jipipe-v3-volvox-svg-dark.png");
+
+/// The square Volvox mark for the future window icon of the Volvox variant
+/// (work item #3). Window icons are square OS convention; the header uses
+/// the wide lockups above.
+#[allow(dead_code)]
+pub const VOLVOX_WINDOW_ICON_PNG: &[u8] = include_bytes!("../packaging/logos/jipipe-512-v3-volvox.png");
+
+/// The square brand mark for the native window icon (OS convention — the
+/// header shows the wide lockup with the baked-in wordmark instead).
+pub const WINDOW_ICON_PNG: &[u8] = include_bytes!("../packaging/logos/jipipe-512-v3.png");
+
+/// Decode a bundled logo PNG into an egui image for GPU upload.
+fn decode_logo_image(bytes: &[u8]) -> Result<egui::ColorImage, image::ImageError> {
+    let (rgba, w, h) = decode_png(bytes)?;
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        [w as usize, h as usize],
+        &rgba,
+    ))
 }
 
-/// The logo as `egui::IconData` (unmultiplied RGBA bytes + size) for the
-/// native window icon.
+/// The header lockup for the given theme tone as an in-memory image for
+/// display in the header (the wordmark is part of the asset — never retyped
+/// as UI text).
+pub fn load_header_logo(brightness: Brightness) -> Result<egui::ColorImage, image::ImageError> {
+    decode_logo_image(match brightness {
+        Brightness::Light => HEADER_LOGO_LIGHT_PNG,
+        Brightness::Dark => HEADER_LOGO_DARK_PNG,
+    })
+}
+
+/// The window icon as `egui::IconData` (unmultiplied RGBA bytes + size) for
+/// the native window icon — the square brand mark.
 pub fn window_icon() -> Option<egui::IconData> {
-    match decode_logo() {
+    match decode_png(WINDOW_ICON_PNG) {
         Ok((rgba, width, height)) => Some(egui::IconData { rgba, width, height }),
         Err(e) => {
             eprintln!("Failed to decode window icon: {e}");
@@ -562,20 +589,30 @@ mod tests {
     }
 
     #[test]
-    fn logo_decodes_to_512x512_rgba() {
-        let logo = load_logo().expect("logo PNG must decode");
-        assert_eq!(logo.width(), 512);
-        assert_eq!(logo.height(), 512);
-        assert_eq!(logo.pixels.len(), 512 * 512);
+    fn header_lockups_decode_per_tone() {
+        // The header assets are the supplied lockups WITH the wordmark baked
+        // in (light 1024x291, dark 923x253). The exact dimensions pin the
+        // correct files: a square-mark swap fails here.
+        let light = load_header_logo(Brightness::Light).expect("light lockup must decode");
+        assert_eq!((light.width(), light.height()), (1024, 291));
+        let dark = load_header_logo(Brightness::Dark).expect("dark lockup must decode");
+        assert_eq!((dark.width(), dark.height()), (923, 253));
     }
 
     #[test]
-    fn volvox_logo_is_bundled_for_work_item_3() {
-        // The Volvox rebrand asset ships with the launcher already (user
-        // decision, work item #6); work item #3 flips PRODUCT_VARIANT + this
-        // asset. Decoding must work so the swap is an asset change only.
-        let img = image::load_from_memory(VOLVOX_LOGO_PNG).expect("volvox logo must decode");
-        assert_eq!(img.width(), 512);
+    fn volvox_logos_are_bundled_for_work_item_3() {
+        // The Volvox rebrand ships with the launcher already (user decision,
+        // work item #6); work item #3 swaps the header lockup + window icon
+        // to these assets. Decoding must work so the swap is asset-only.
+        let light = image::load_from_memory(HEADER_LOGO_VOLVOX_LIGHT_PNG)
+            .expect("volvox light lockup must decode");
+        assert_eq!((light.width(), light.height()), (1920, 546));
+        let dark = image::load_from_memory(HEADER_LOGO_VOLVOX_DARK_PNG)
+            .expect("volvox dark lockup must decode");
+        assert_eq!((dark.width(), dark.height()), (1731, 474));
+        let icon =
+            image::load_from_memory(VOLVOX_WINDOW_ICON_PNG).expect("volvox window icon must decode");
+        assert_eq!((icon.width(), icon.height()), (512, 512));
     }
 
     #[test]

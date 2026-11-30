@@ -7,8 +7,9 @@ use crate::platform::LaunchMode;
 use crate::self_update;
 use crate::theme;
 use crate::widgets;
-use egui::{pos2, Color32, ColorImage, Rect, TextureHandle};
-use std::path::Path;use std::sync::atomic::{AtomicBool, Ordering};
+use egui::{pos2, Color32, Rect, TextureHandle};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
@@ -205,7 +206,7 @@ pub struct LauncherApp {
     rx: Receiver<ProgressMessage>,
     cancel_flag: Arc<AtomicBool>,
     launch_after: Option<std::time::Instant>,
-    logo: Option<TextureHandle>,
+    logo: HeaderLogos,
     /// Bundled JIPipe icons (light + dark); `None` if the PNGs failed to
     /// decode (rows/buttons then render without icons).
     icons: Option<theme::IconTextures>,
@@ -236,7 +237,7 @@ impl LauncherApp {
         let (tx, rx) = mpsc::channel();
         let cancel_flag = Arc::new(AtomicBool::new(false));
 
-        let logo = load_logo_texture(&ctx);
+        let logo = HeaderLogos::load(&ctx);
         let icons = theme::IconTextures::load(&ctx);
 
         // In mockup mode we deliberately do NOT spawn the worker, so no
@@ -287,7 +288,7 @@ impl LauncherApp {
         icons: Option<theme::IconTextures>,
     ) -> (Self, Sender<ProgressMessage>) {
         let (tx, rx) = mpsc::channel();
-        let logo = load_logo_texture(&egui::Context::default());
+        let logo = HeaderLogos::load(&egui::Context::default());
         let app = Self {
             config: Config::default(),
             mode: LaunchMode::Jipipe,
@@ -352,47 +353,28 @@ impl LauncherApp {
         intent
     }
 
-    /// Header chrome: the JIPipe v3 logo + the product wordmark (with an
-    /// optional variant subscript), top-left as in the design mockups.
-    /// The logo is drawn at its mockup proportion (~96 px); the wordmark at
-    /// [`theme::FONT_WORDMARK`].
+    /// Header chrome: the bundled JIPipe lockup (the wordmark is baked into
+    /// the PNG), tone-matched to the theme, top-left as in the design
+    /// mockups. The wordmark is never retyped as UI text — the asset is the
+    /// only source of the lockup.
     fn draw_header(&self, ui: &mut egui::Ui, brightness: theme::Brightness) {
-        let palette = brightness.palette();
-        ui.horizontal(|ui| {
-            if let Some(logo) = &self.logo {
-                // Painted via `painter.image` (like the icons) rather than
-                // the Image widget: the handle is already decoded in memory,
-                // and the widget's texture-loader path would defer/pend the
-                // first draw.
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(100.0, 100.0), egui::Sense::hover());
-                ui.painter().image(
-                    logo.id(),
-                    rect,
-                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-                ui.add_space(14.0);
-            }
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new(theme::PRODUCT_NAME)
-                            .size(theme::FONT_WORDMARK)
-                            .color(palette.text),
-                    );
-                    if let Some(variant) = theme::PRODUCT_VARIANT {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                            ui.label(
-                                egui::RichText::new(variant)
-                                    .size(theme::FONT_HUGE)
-                                    .color(palette.muted),
-                            );
-                        });
-                    }
-                });
-            });
-        });
+        if let Some(logo) = self.logo.get(brightness) {
+            // Native aspect at a fixed 100 px height (the light and dark
+            // renditions differ slightly in proportions). Painted via
+            // `painter.image` (like the icons) rather than the Image widget:
+            // the handle is already decoded in memory, and the widget's
+            // texture-loader path would defer/pend the first draw.
+            let native = logo.size_vec2();
+            let h = 100.0;
+            let w = h * native.x / native.y;
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+            ui.painter().image(
+                logo.id(),
+                rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
     }
 
     /// The per-state content, centered within the body band.
@@ -1199,16 +1181,41 @@ pub const MOCKUP_WINDOW_SIZE: [f32; 2] = [WINDOW_SIZE[0], WINDOW_SIZE[1] + MOCKU
 /// Height of the mockup control strip.
 pub const MOCKUP_STRIP_HEIGHT: f32 = 44.0;
 
-/// Upload the JIPipe brand logo as a GPU texture for display in the header.
-/// Returns `None` if the bundled PNG cannot be decoded (the UI then simply
-/// omits the logo).
-fn load_logo_texture(ctx: &egui::Context) -> Option<TextureHandle> {
-    let logo: ColorImage = theme::load_logo().ok()?;
-    Some(ctx.load_texture(
-        "jipipe-logo",
-        logo,
-        egui::TextureOptions::LINEAR,
-    ))
+/// The bundled header lockups (the wordmark is baked into the PNGs), one
+/// texture per theme tone — the light and dark renditions differ slightly
+/// in proportions, so each is drawn at its own native aspect.
+struct HeaderLogos {
+    light: Option<TextureHandle>,
+    dark: Option<TextureHandle>,
+}
+
+impl HeaderLogos {
+    /// Decode and upload both tone renditions. A tone that fails to decode
+    /// stays `None` (the header then omits the lockup).
+    fn load(ctx: &egui::Context) -> Self {
+        let upload = |name: &str, result| match result {
+            Ok(img) => Some(ctx.load_texture(name, img, egui::TextureOptions::LINEAR)),
+            Err(_) => None,
+        };
+        Self {
+            light: upload(
+                "jipipe-logo-light",
+                theme::load_header_logo(theme::Brightness::Light),
+            ),
+            dark: upload(
+                "jipipe-logo-dark",
+                theme::load_header_logo(theme::Brightness::Dark),
+            ),
+        }
+    }
+
+    /// The lockup matching the theme tone.
+    fn get(&self, brightness: theme::Brightness) -> Option<&TextureHandle> {
+        match brightness {
+            theme::Brightness::Light => self.light.as_ref(),
+            theme::Brightness::Dark => self.dark.as_ref(),
+        }
+    }
 }
 
 /// Send a progress message to the UI thread and wake it up.
@@ -2058,12 +2065,15 @@ mod tests {
         // …and the button row the 16 px set (cancel, skip, update).
         let buttons = sizes.iter().filter(|s| *s == &(16.0, 16.0)).count();
         assert!(buttons >= 3, "expected >=3 16px button icons, got {sizes:?}");
-        // Nothing is scaled to an in-between size (the 100 px header logo is
-        // the only other legitimate size).
+        // Nothing is scaled to an in-between size (the ~352x100 header
+        // lockup is the only other legitimate image).
+        let logo_w = 100.0 * 1024.0 / 291.0;
         assert!(
             sizes
                 .iter()
-                .all(|s| *s == (16.0, 16.0) || *s == (24.0, 24.0) || *s == (100.0, 100.0)),
+                .all(|s| *s == (16.0, 16.0)
+                    || *s == (24.0, 24.0)
+                    || ((s.0 - logo_w).abs() < 0.5 && (s.1 - 100.0).abs() < 0.5)),
             "icons must be drawn 1:1, got {sizes:?}"
         );
     }
@@ -2114,21 +2124,45 @@ mod tests {
         assert!(all_text(&shapes).iter().any(|t| t == "50.0%"));
     }
 
+    /// Texture id of the header lockup (the only drawn image ~100 px tall).
+    fn logo_texture_id(shapes: &[egui::epaint::ClippedShape]) -> Option<egui::TextureId> {
+        shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Mesh(m) if m.calc_bounds().height() >= 90.0 => Some(m.texture_id),
+                _ => None,
+            })
+            .next()
+    }
+
     #[test]
-    fn header_lockup_matches_mockup_proportions() {
+    fn header_draws_only_the_bundled_lockup() {
         let shapes = render_shapes(GuiState::Checking, egui::Theme::Light);
-        // The mockup renders the wordmark nearly logo-height (ratio ≈ 0.7):
-        // a 100 px logo carries a 64 px wordmark.
-        assert_eq!(
-            text_section_font_size(&shapes, "JIPipe"),
-            Some(64.0),
-            "the wordmark must use the mockup proportion"
-        );
-        let sizes = image_rect_sizes(&shapes);
+        // The bundled lockup carries the wordmark — the code must NOT retype
+        // it (a self-drawn "JIPipe" label next to the mark was exactly the
+        // fake lockup this replaces).
         assert!(
-            sizes.contains(&(100.0, 100.0)),
-            "the logo must be drawn 100x100 (got {sizes:?})"
+            !all_text(&shapes).iter().any(|t| t == "JIPipe"),
+            "the header must not draw the wordmark as text (texts: {:?})",
+            all_text(&shapes)
         );
+        // The lockup is drawn at its native aspect (1024x291 light asset) at
+        // a 100 px height — not squeezed into a square.
+        let sizes = image_rect_sizes(&shapes);
+        let logo_w = 100.0 * 1024.0 / 291.0;
+        assert!(
+            sizes.iter().any(|(w, h)| (h - 100.0).abs() < 0.5 && (w - logo_w).abs() < 0.5),
+            "the lockup must be drawn ~{logo_w:.1}x100 (got {sizes:?})"
+        );
+    }
+
+    #[test]
+    fn header_logo_texture_switches_with_theme() {
+        let light = logo_texture_id(&render_shapes(GuiState::Checking, egui::Theme::Light));
+        let dark = logo_texture_id(&render_shapes(GuiState::Checking, egui::Theme::Dark));
+        // The light and dark renditions are distinct assets.
+        assert!(light.is_some() && dark.is_some(), "both tones must render the lockup");
+        assert_ne!(light, dark, "dark theme must use the dark lockup rendition");
     }
 
     #[test]
@@ -2488,11 +2522,6 @@ mod tests {
         assert!(fills.contains(&theme::DARK.progress_fill));
         // …but the dark track color.
         assert!(fills.contains(&theme::DARK.extreme_bg));
-        // And the wordmark switches to the dark foreground color.
-        assert_eq!(
-            text_section_color(&shapes, "JIPipe"),
-            Some(theme::DARK.text)
-        );
     }
 
     // ---------------------------------------------------------------------
@@ -2649,11 +2678,6 @@ mod tests {
             fills.contains(&theme::DARK.extreme_bg),
             "dark selection must paint the dark progress-bar track (fills: {fills:?})"
         );
-        assert_eq!(
-            text_section_color(&shapes, "JIPipe"),
-            Some(theme::DARK.text),
-            "the wordmark must use the dark foreground color"
-        );
     }
 
     fn all_text(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
@@ -2670,13 +2694,8 @@ mod tests {
     }
 
     #[test]
-    fn render_chrome_uses_wordmark_and_heading_sizes() {
+    fn render_chrome_uses_heading_sizes() {
         let shapes = render_shapes(GuiState::Checking, egui::Theme::Light);
-        assert_eq!(
-            text_section_font_size(&shapes, "JIPipe"),
-            Some(theme::FONT_WORDMARK),
-            "the header wordmark must use the brand wordmark size"
-        );
         assert_eq!(
             text_section_font_size(&shapes, "Checking for latest snapshot..."),
             Some(theme::FONT_HUGE),
