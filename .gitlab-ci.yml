@@ -6,12 +6,50 @@ stages:
 variables:
   CARGO_HOME: $CI_PROJECT_DIR/.cargo
   PACKAGE_NAME: "jipipe-launcher"
+  # The launcher_ci_base_image job reaches its docker:24-dind service over
+  # TCP; disabling TLS makes the dind daemon listen on that port without
+  # certificates (jipipe-3 pattern).
+  DOCKER_TLS_CERTDIR: ""
+
+# One base image for every Linux CI job (see ci/Dockerfile): built and
+# pushed by the launcher_ci_base_image job when ci/Dockerfile changes on
+# master, so no job installs packages at runtime. Pattern from jipipe-3
+# (jipipe_ci_base_image). Windows/macOS run on shell executors, which
+# ignore `image:`.
+default:
+  image: appsysbiohkijena/jipipe-launcher-ci-base:latest
+
+launcher_ci_base_image:
+  stage: ".pre"
+  image: docker:24
+  services:
+    - docker:24-dind
+  variables:
+    # The docker CLI must reach the dind service over TCP: the default
+    # unix:///var/run/docker.sock does not exist in the job container
+    # because the daemon runs in the separate service container. TLS is
+    # disabled by the global DOCKER_TLS_CERTDIR variable.
+    DOCKER_HOST: tcp://docker:2375
+  before_script: []
+  script:
+    - docker login -u "$DOCKER_HUB_USERNAME" -p "$DOCKER_HUB_TOKEN"
+    - docker build -t appsysbiohkijena/jipipe-launcher-ci-base:latest -f ci/Dockerfile .
+    - docker push appsysbiohkijena/jipipe-launcher-ci-base:latest
+  rules:
+    # Rebuild the base image automatically on master; on feature branches the
+    # job is available manually (pushing from a branch requires
+    # DOCKER_HUB_TOKEN, which is protected and only available on master).
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        - ci/Dockerfile
+    - if: $CI_COMMIT_BRANCH
+      changes:
+        - ci/Dockerfile
+      when: manual
+      allow_failure: true
 
 build:linux:
   stage: build
-  image: rust:1.93-slim
-  before_script:
-    - apt-get update && apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
   script:
     - cargo build --release
     - cp target/release/jipipe-launcher jipipe-launcher-linux-x64
@@ -58,11 +96,8 @@ build:macos:
 
 package:linux:
   stage: package
-  image: ubuntu:22.04
   needs:
     - build:linux
-  before_script:
-    - apt-get update && apt-get install -y curl fuse libfuse2 file
   script:
     - chmod +x jipipe-launcher-linux-x64
     - tar -czf jipipe-launcher-linux-x64.tar.gz jipipe-launcher-linux-x64
@@ -115,11 +150,8 @@ package:macos:
 
 publish:linux:
   stage: publish
-  image: alpine:latest
   needs:
     - package:linux
-  before_script:
-    - apk add --no-cache curl
   script:
     - |
       if [ -z "$PACKAGE_UPLOAD_TOKEN" ]; then
