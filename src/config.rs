@@ -22,6 +22,15 @@ pub struct Config {
     pub last_checked: Option<String>,
     #[serde(default)]
     pub pending_launcher_update: Option<PendingLauncherUpdate>,
+    /// Whether the launcher may update JIPipe without asking first (the
+    /// "Automatically update JIPipe" checkbox). Absent key → true, so
+    /// configs written before this flag keep today's auto-update behavior.
+    #[serde(default = "default_auto_update")]
+    pub auto_update: bool,
+}
+
+fn default_auto_update() -> bool {
+    true
 }
 
 fn default_api_base_url() -> String {
@@ -36,6 +45,7 @@ impl Default for Config {
             installed_path: None,
             last_checked: None,
             pending_launcher_update: None,
+            auto_update: default_auto_update(),
         }
     }
 }
@@ -97,6 +107,22 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_without_auto_update_key_defaults_to_true() {
+        // Files written by 2.1.1 have no such key: auto-update must stay on.
+        let config: Config =
+            serde_json::from_str(r#"{"api_base_url":"https://jipipe.hki-jena.de"}"#).unwrap();
+        assert!(config.auto_update);
+    }
+
+    #[test]
+    fn auto_update_false_round_trips() {
+        let mut config = Config::default();
+        config.auto_update = false;
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(!serde_json::from_str::<Config>(&json).unwrap().auto_update);
+    }
 
     #[test]
     fn test_default_config() {
