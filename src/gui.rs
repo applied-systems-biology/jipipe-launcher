@@ -7,7 +7,8 @@ use crate::platform::LaunchMode;
 use crate::self_update;
 use crate::theme;
 use crate::widgets;
-use egui::{pos2, Color32, ColorImage, Rect, TextureHandle};use std::sync::atomic::{AtomicBool, Ordering};
+use egui::{pos2, Color32, ColorImage, Rect, TextureHandle};
+use std::path::Path;use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
@@ -220,6 +221,11 @@ pub struct LauncherApp {
     /// switch states, themes and launch mode (for inspecting the UI without
     /// triggering a real download).
     mockup: bool,
+    /// When set, `save_config` writes here instead of the real user settings
+    /// file. Production leaves it `None`; tests set it so state-machine tests
+    /// can exercise the persistence paths without touching the user's
+    /// settings (same pattern as `Config::save_to`).
+    config_path_override: Option<std::path::PathBuf>,
     mockup_theme: MockupTheme,
     mockup_selected: MockupState,
     mockup_version: String,
@@ -252,6 +258,7 @@ impl LauncherApp {
             countdown_deadline: None,
             countdown_armed: true,
             mockup,
+            config_path_override: None,
             mockup_theme: MockupTheme::FollowSystem,
             mockup_selected: MockupState::Checking,
             mockup_version: "6.0.0-snapshot42".to_string(),
@@ -284,6 +291,7 @@ impl LauncherApp {
             countdown_deadline: None,
             countdown_armed: true,
             mockup: false,
+            config_path_override: None,
             mockup_theme: MockupTheme::FollowSystem,
             mockup_selected: MockupState::from_state(&state),
             mockup_version: "6.0.0-snapshot42".to_string(),
@@ -304,7 +312,6 @@ impl LauncherApp {
         state: &GuiState,
         brightness: theme::Brightness,
     ) -> UserIntent {
-        let palette = brightness.palette();
         let mut intent = UserIntent::None;
 
         ui.vertical(|ui| {
@@ -567,7 +574,6 @@ impl LauncherApp {
         ui: &mut egui::Ui,
         icon: widgets::Icon,
         text: &str,
-        palette: theme::Palette,
         icons: Option<&theme::IconSet>,
     ) {
         ui.horizontal(|ui| {
@@ -599,7 +605,9 @@ impl LauncherApp {
         current: &str,
         brightness: theme::Brightness,
     ) -> UserIntent {
-        let palette = brightness.palette();
+        // A lost settings.json can leave the current version blank while the
+        // instance dir still exists — never render a trailing blank.
+        let current = if current.is_empty() { "unknown" } else { current };
 
         if self.countdown_deadline.is_none()
             && self.config.auto_update
@@ -627,7 +635,6 @@ impl LauncherApp {
                 ui,
                 widgets::Icon::Info,
                 &format!("The current version is {} {}", theme::PRODUCT_NAME, current),
-                palette,
                 icons,
             );
             ui.add_space(6.0);
@@ -638,7 +645,6 @@ impl LauncherApp {
                     "You can update to {} {}",
                     theme::PRODUCT_NAME, snapshot.version
                 ),
-                palette,
                 icons,
             );
             ui.add_space(6.0);
@@ -743,9 +749,57 @@ impl LauncherApp {
         intent
     }
 
+    /// Persist the config, honoring the test-only path override (never
+    /// touches the real user settings from a test).
+    fn save_config(&self) {
+        match &self.config_path_override {
+            Some(path) => {
+                let _ = self.config.save_to(path);
+            }
+            None => {
+                let _ = self.config.save();
+            }
+        }
+    }
+
+    /// Leave the update prompt by launching the installed version (Skip).
+    ///
+    /// Takes an explicit instance directory so tests can exercise the real
+    /// code paths against an empty dir (no real JIPipe is ever spawned — the
+    /// launch fails with "Executable not found").
+    ///
+    /// Returns `true` when the launch succeeded (the caller closes the
+    /// window). Always clears the countdown: a Retry after a failed launch
+    /// must re-arm a fresh 5 s window, never auto-start the update the user
+    /// just skipped.
+    fn skip_update_in(&mut self, instance_dir: &Path) -> bool {
+        let version = self
+            .config
+            .installed_version
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string());
+        self.state = GuiState::Launching(version.clone());
+        self.countdown_deadline = None;
+        match launcher::launch_in(instance_dir, self.mode) {
+            Err(e) => {
+                self.state = GuiState::Error(format!("Failed to launch: {}", e));
+                false
+            }
+            Ok(()) => {
+                // installed_version is unchanged by a skip — never write a
+                // made-up version (e.g. "unknown") into the config.
+                self.config.installed_path = Some(instance::get_instance_dir());
+                self.config.last_checked = Some(now_iso8601());
+                self.save_config();
+                true
+            }
+        }
+    }
+
     /// Restart the update-check worker after a failed run.
     fn retry(&mut self, ctx: &egui::Context) {
         self.cancel_flag.store(true, Ordering::Relaxed);
+        self.countdown_deadline = None;
         let (tx, rx) = mpsc::channel();
         self.rx = rx;
         self.cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1022,26 +1076,20 @@ impl eframe::App for LauncherApp {
 
         let state = self.state.clone();
         let brightness = theme::brightness_of(ctx.system_theme());
-        let mut intent = egui::CentralPanel::default()
+        let intent = egui::CentralPanel::default()
             .show(ctx, |ui| self.draw_body(ui, &state, brightness))
             .inner;
 
-        if countdown_fired {
-            intent = UserIntent::StartUpdate;
-        }
+        let intent = resolve_intent(intent, countdown_fired);
 
         // Keep the countdown ticking: wake the loop at the next second
         // boundary so the label counts down without user input.
-        if let Some(remaining) = countdown_remaining(self.countdown_deadline, std::time::Instant::now()) {
-            if let Some(deadline) = self.countdown_deadline {
-                let frac = deadline.saturating_duration_since(std::time::Instant::now());
-                ctx.request_repaint_after(
-                    std::time::Duration::from_nanos(frac.subsec_nanos() as u64).max(
-                        std::time::Duration::from_millis(1),
-                    ),
-                );
-                let _ = remaining;
-            }
+        if let Some(deadline) = self.countdown_deadline {
+            let frac = deadline.saturating_duration_since(std::time::Instant::now());
+            ctx.request_repaint_after(
+                std::time::Duration::from_nanos(frac.subsec_nanos() as u64)
+                    .max(std::time::Duration::from_millis(1)),
+            );
         }
 
         match intent {
@@ -1068,19 +1116,7 @@ impl eframe::App for LauncherApp {
             }
             UserIntent::SkipUpdate => {
                 // Launch the installed version without updating.
-                let version = self
-                    .config
-                    .installed_version
-                    .clone()
-                    .unwrap_or_else(|| "unknown".to_string());
-                self.state = GuiState::Launching(version.clone());
-                if let Err(e) = launcher::launch(self.mode) {
-                    self.state = GuiState::Error(format!("Failed to launch: {}", e));
-                } else {
-                    self.config.installed_version = Some(version);
-                    self.config.installed_path = Some(instance::get_instance_dir());
-                    self.config.last_checked = Some(now_iso8601());
-                    let _ = self.config.save();
+                if self.skip_update_in(&instance::get_instance_dir()) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -1276,11 +1312,10 @@ fn spawn_worker(
                 });
 
                 let instance_installed = instance::is_instance_installed();
-                let needs_update = config
-                    .installed_version
-                    .as_ref()
-                    .map(|v| v != &snapshot.version)
-                    .unwrap_or(true);
+                let needs_update = version_differs(
+                    config.installed_version.as_deref(),
+                    &snapshot.version,
+                );
 
                 if should_prompt_update(
                     config.installed_version.as_deref(),
@@ -1330,11 +1365,18 @@ fn spawn_worker(
     });
 }
 
+/// True when the fetched version differs from the installed one (a missing
+/// installed version counts as different). The single version-compare rule
+/// for the JIPipe update flow; `should_prompt_update` builds on it.
+fn version_differs(installed: Option<&str>, latest: &str) -> bool {
+    installed.map(|v| v != latest).unwrap_or(true)
+}
+
 /// True when the launcher must ask the user before updating: the fetched
 /// version differs from the installed one **and** an instance is actually
 /// installed (a first run auto-installs without a prompt).
 fn should_prompt_update(installed: Option<&str>, latest: &str, instance_installed: bool) -> bool {
-    installed.map(|v| v != latest).unwrap_or(true) && instance_installed
+    version_differs(installed, latest) && instance_installed
 }
 
 /// The JIPipe download → extract → install phase, as a worker-thread body.
@@ -1429,11 +1471,23 @@ fn spawn_download_worker(
     std::thread::spawn(move || download_worker_body(&tx, &ctx, &snapshot, &cancel_flag));
 }
 
+/// Length of the update countdown in seconds (the "Update (Ns)" window).
+pub const COUNTDOWN_SECS: u64 = 5;
+
+/// Merge the frame's drawn intent with the countdown expiry: the auto-fire
+/// only applies when the user clicked nothing this frame — an explicit
+/// Cancel/Skip click in the expiry frame must win.
+fn resolve_intent(drawn: UserIntent, countdown_fired: bool) -> UserIntent {
+    if countdown_fired && drawn == UserIntent::None {
+        UserIntent::StartUpdate
+    } else {
+        drawn
+    }
+}
+
 /// Seconds until the update countdown expires (`None`: not running).
 /// Rounds up (1.5 s left → 2), so the button never shows a stale "0s" while
 /// time remains.
-pub const COUNTDOWN_SECS: u64 = 5;
-
 fn countdown_remaining(
     deadline: Option<std::time::Instant>,
     now: std::time::Instant,
@@ -1752,6 +1806,149 @@ mod tests {
             });
         });
         assert!(app.countdown_deadline.is_none(), "stays disarmed");
+    }
+
+    #[test]
+    fn resolve_intent_prefers_explicit_click_over_countdown_expiry() {
+        // The countdown may expire in the exact frame the user clicks
+        // Cancel/Skip (~16 ms window at the 0 s boundary). The explicit
+        // intent must win — the auto-fire only applies when the user
+        // clicked nothing.
+        assert_eq!(
+            resolve_intent(UserIntent::CancelUpdate, true),
+            UserIntent::CancelUpdate
+        );
+        assert_eq!(
+            resolve_intent(UserIntent::SkipUpdate, true),
+            UserIntent::SkipUpdate
+        );
+        assert_eq!(
+            resolve_intent(UserIntent::None, true),
+            UserIntent::StartUpdate
+        );
+        assert_eq!(resolve_intent(UserIntent::None, false), UserIntent::None);
+        assert_eq!(
+            resolve_intent(UserIntent::Retry, false),
+            UserIntent::Retry
+        );
+    }
+
+    #[test]
+    fn skip_update_clears_the_countdown_and_reports_failure_without_instance() {
+        // Skip (even when the launch fails — the plausible reason someone
+        // skips) must clear the countdown: a Retry then re-arms a FRESH 5 s
+        // window instead of instantly auto-starting the skipped update.
+        let (mut app, _tx) = LauncherApp::new_with_channel_for_testing(
+            MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+        );
+        app.countdown_deadline =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        app.config.installed_version = Some("6.0.0 (snapshot 41)".to_string());
+        let empty = std::env::temp_dir().join(format!(
+            "jipipe-launcher-test-skip-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&empty).unwrap();
+        let launched = app.skip_update_in(&empty);
+        let _ = std::fs::remove_dir_all(&empty);
+        assert!(!launched, "an empty instance dir cannot launch");
+        assert!(
+            matches!(app.state, GuiState::Error(_)),
+            "launch failure must surface as the Error screen"
+        );
+        assert!(
+            app.countdown_deadline.is_none(),
+            "leaving the prompt must clear the countdown"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skip_update_success_does_not_invent_an_installed_version() {
+        use std::os::unix::fs::PermissionsExt;
+        // Success path with a fake executable (a shell script that exits
+        // immediately): Skip must persist last_checked but must NOT write a
+        // made-up version into installed_version (the blank-version edge).
+        //
+        // Fully hermetic: the fake install lives in a temp dir (named after
+        // the real jaunch executable for this platform) and the config is
+        // saved to a temp file via `config_path_override` — the real user
+        // instance dir and settings.json are never touched. (An earlier
+        // draft of this test used `instance::get_instance_dir()` directly —
+        // that deleted the real installed snapshot. Never point tests at the
+        // real data dir.)
+        let (mut app, _tx) = LauncherApp::new_with_channel_for_testing(
+            MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+        );
+        assert!(app.config.installed_version.is_none());
+
+        let dir = std::env::temp_dir().join(format!(
+            "jipipe-launcher-test-skip-ok-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(crate::platform::jaunch_executable_name(LaunchMode::Jipipe));
+        std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let settings = std::env::temp_dir().join(format!(
+            "jipipe-launcher-test-skip-ok-settings-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        app.config_path_override = Some(settings.clone());
+
+        let launched = app.skip_update_in(&dir);
+        assert!(launched, "the fake executable must spawn");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let saved = Config::load_from(&settings);
+        let _ = std::fs::remove_file(&settings);
+        assert!(
+            saved.installed_version.is_none(),
+            "Skip must not invent an installed version (got {:?})",
+            saved.installed_version
+        );
+        assert!(saved.last_checked.is_some(), "last_checked is stamped");
+    }
+
+    #[test]
+    fn render_prompt_shows_unknown_for_a_blank_current_version() {
+        // Corrupted settings with the instance dir intact can leave the
+        // current version blank; the row must not read "… is JIPipe " with a
+        // trailing blank.
+        let snapshot = api::SnapshotInfo {
+            version: "6.0.0 (snapshot 42)".to_string(),
+            downloads: Vec::new(),
+            release_date: None,
+            launcher_version: None,
+            changelog_url: None,
+        };
+        let shapes = render_shapes(
+            GuiState::UpdateAvailable {
+                snapshot,
+                current: String::new(),
+            },
+            egui::Theme::Light,
+        );
+        assert!(
+            all_text(&shapes)
+                .iter()
+                .any(|t| t.contains("The current version is JIPipe unknown")),
+            "texts: {:?}",
+            all_text(&shapes)
+        );
     }
 
     #[test]

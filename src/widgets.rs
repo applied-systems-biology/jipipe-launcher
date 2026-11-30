@@ -8,7 +8,7 @@
 //! tokens directly.
 
 use crate::theme;
-use egui::{Color32, CornerRadius, FontId, pos2, vec2, Pos2, Rect, Response, Stroke, Ui};
+use egui::{Color32, CornerRadius, FontId, pos2, vec2, Rect, Response, Stroke, Ui};
 
 /// Names of the bundled JIPipe icons (16 px PNGs in
 /// `packaging/icons/{light,dark}-16/`, loaded as textures by
@@ -94,7 +94,7 @@ pub fn button(
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(theme::BUTTON_CORNER_RADIUS),
-        Stroke::new(1.0, stroke_color),
+        Stroke::new(1.0_f32, stroke_color),
         egui::StrokeKind::Inside,
     );
 
@@ -156,7 +156,7 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
     let (fill, stroke) = if *checked {
         (p.brand_blue, Stroke::NONE)
     } else {
-        (p.panel_background, Stroke::new(1.0, p.border))
+        (p.panel_background, Stroke::new(1.0_f32, p.border))
     };
     ui.painter()
         .rect_filled(box_rect, CornerRadius::same(4), fill);
@@ -171,14 +171,14 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
                 pos2(small.left(), small.center().y),
                 pos2(small.center().x, small.bottom()),
             ],
-            Stroke::new(2.0, Color32::WHITE),
+            Stroke::new(2.0_f32, Color32::WHITE),
         );
         ui.painter().line_segment(
             [
                 pos2(small.center().x, small.bottom()),
                 pos2(small.right(), small.top()),
             ],
-            Stroke::new(2.0, Color32::WHITE),
+            Stroke::new(2.0_f32, Color32::WHITE),
         );
     }
 
