@@ -354,20 +354,30 @@ impl LauncherApp {
     }
 
     /// Header chrome: the bundled JIPipe lockup (the wordmark is baked into
-    /// the PNG), tone-matched to the theme, top-left as in the design
-    /// mockups. The wordmark is never retyped as UI text — the asset is the
-    /// only source of the lockup.
+    /// the PNG), tone-matched to the theme. Centered horizontally with a top
+    /// padding (user feedback). The wordmark is never retyped as UI text —
+    /// the asset is the only source of the lockup.
     fn draw_header(&self, ui: &mut egui::Ui, brightness: theme::Brightness) {
         if let Some(logo) = self.logo.get(brightness) {
+            ui.add_space(HEADER_TOP_PADDING);
             // Native aspect at a fixed 100 px height (the light and dark
-            // renditions differ slightly in proportions). Painted via
-            // `painter.image` (like the icons) rather than the Image widget:
-            // the handle is already decoded in memory, and the widget's
-            // texture-loader path would defer/pend the first draw.
+            // renditions differ slightly in proportions). Centered on the
+            // main axis by computed offset (`horizontal_centered` only
+            // centers the cross axis in a row, so it cannot be used).
             let native = logo.size_vec2();
             let h = 100.0;
             let w = h * native.x / native.y;
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+            let avail = ui.available_width();
+            let x_off = ((avail - w) / 2.0).max(0.0);
+            let cursor = ui.cursor().min;
+            let rect = Rect::from_min_size(
+                pos2(cursor.x + x_off, cursor.y),
+                egui::vec2(w, h),
+            );
+            // Painted via `painter.image` (like the icons) rather than the
+            // Image widget: the handle is already decoded in memory, and the
+            // widget's texture-loader path would defer/pend the first draw.
+            ui.allocate_rect(rect, egui::Sense::hover());
             ui.painter().image(
                 logo.id(),
                 rect,
@@ -1180,6 +1190,9 @@ pub const WINDOW_SIZE: [f32; 2] = [520.0, 420.0];
 pub const MOCKUP_WINDOW_SIZE: [f32; 2] = [WINDOW_SIZE[0], WINDOW_SIZE[1] + MOCKUP_STRIP_HEIGHT];
 /// Height of the mockup control strip.
 pub const MOCKUP_STRIP_HEIGHT: f32 = 44.0;
+/// Top padding above the header lockup (user feedback: the header needs
+/// breathing room below the window top).
+pub const HEADER_TOP_PADDING: f32 = 24.0;
 
 /// The bundled header lockups (the wordmark is baked into the PNGs), one
 /// texture per theme tone — the light and dark renditions differ slightly
@@ -2135,6 +2148,17 @@ mod tests {
             .next()
     }
 
+    /// Bounding rect of the header lockup (the only drawn image ~100 px tall).
+    fn logo_rect(shapes: &[egui::epaint::ClippedShape]) -> Option<egui::Rect> {
+        shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Mesh(m) if m.calc_bounds().height() >= 90.0 => Some(m.calc_bounds()),
+                _ => None,
+            })
+            .next()
+    }
+
     #[test]
     fn header_draws_only_the_bundled_lockup() {
         let shapes = render_shapes(GuiState::Checking, egui::Theme::Light);
@@ -2148,11 +2172,24 @@ mod tests {
         );
         // The lockup is drawn at its native aspect (1024x291 light asset) at
         // a 100 px height — not squeezed into a square.
-        let sizes = image_rect_sizes(&shapes);
-        let logo_w = 100.0 * 1024.0 / 291.0;
+        let logo = logo_rect(&shapes).expect("the header lockup must render");
+        let expected_w = 100.0 * 1024.0 / 291.0;
         assert!(
-            sizes.iter().any(|(w, h)| (h - 100.0).abs() < 0.5 && (w - logo_w).abs() < 0.5),
-            "the lockup must be drawn ~{logo_w:.1}x100 (got {sizes:?})"
+            (logo.height() - 100.0).abs() < 0.5
+                && (logo.width() - expected_w).abs() < 0.5,
+            "the lockup must be drawn ~{expected_w:.1}x100 (got {logo:?})"
+        );
+        // Horizontally centered in the window (user feedback), with the
+        // defined top padding below the panel margin.
+        let center = logo.center().x;
+        assert!(
+            (center - WINDOW_SIZE[0] / 2.0).abs() < 0.5,
+            "the lockup must be centered (center x: {center})"
+        );
+        assert!(
+            (logo.min.y - (8.0 + HEADER_TOP_PADDING)).abs() < 0.5,
+            "the lockup must sit HEADER_TOP_PADDING below the top margin (min y: {})",
+            logo.min.y
         );
     }
 
