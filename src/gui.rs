@@ -6,8 +6,8 @@ use crate::launcher;
 use crate::platform::LaunchMode;
 use crate::self_update;
 use crate::theme;
-use egui::{ColorImage, TextureHandle};
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::widgets;
+use egui::{pos2, Color32, ColorImage, Rect, TextureHandle};use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
@@ -27,6 +27,13 @@ pub enum ProgressMessage {
     UpdatingLauncher(String),
     /// A launcher self-update failed; the JIPipe flow continues regardless.
     UpdateFailed(String),
+    /// A JIPipe update is available: the worker stopped and waits for the
+    /// user's choice on the update prompt. Carries the fetched snapshot
+    /// (for the download phase) and the currently installed version.
+    UpdateAvailable {
+        snapshot: api::SnapshotInfo,
+        current: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +57,13 @@ enum GuiState {
         speed_bps: f64,
     },
     UpdateFailed(String),
+    /// The update prompt: an update is available and the launcher waits for
+    /// the user's choice (update now / skip / cancel, with the countdown
+    /// running while auto-update is on).
+    UpdateAvailable {
+        snapshot: api::SnapshotInfo,
+        current: String,
+    },
 }
 
 /// Theme selection in mockup mode. `FollowSystem` mirrors what the app does
@@ -73,10 +87,11 @@ enum MockupState {
     Error,
     UpdatingLauncher,
     UpdateFailed,
+    UpdateAvailable,
 }
 
 impl MockupState {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Checking,
         Self::Downloading,
         Self::Extracting,
@@ -86,6 +101,7 @@ impl MockupState {
         Self::Error,
         Self::UpdatingLauncher,
         Self::UpdateFailed,
+        Self::UpdateAvailable,
     ];
 
     fn label(self) -> &'static str {
@@ -99,6 +115,7 @@ impl MockupState {
             Self::Error => "Error",
             Self::UpdatingLauncher => "Updating launcher",
             Self::UpdateFailed => "Update failed",
+            Self::UpdateAvailable => "Update available",
         }
     }
 
@@ -116,6 +133,7 @@ impl MockupState {
             GuiState::UpToDate(_) => Self::UpToDate,
             GuiState::UpdatingLauncher { .. } => Self::UpdatingLauncher,
             GuiState::UpdateFailed(_) => Self::UpdateFailed,
+            GuiState::UpdateAvailable { .. } => Self::UpdateAvailable,
         }
     }
 
@@ -145,6 +163,19 @@ impl MockupState {
                 speed_bps: 15.0 * 1024.0 * 1024.0,
             },
             Self::UpdateFailed => GuiState::UpdateFailed("checksum mismatch".to_string()),
+            Self::UpdateAvailable => {
+                let snapshot = api::SnapshotInfo {
+                    version: version.to_string(),
+                    downloads: Vec::new(),
+                    release_date: None,
+                    launcher_version: None,
+                    changelog_url: Some("https://jipipe.hki-jena.de/changes".to_string()),
+                };
+                GuiState::UpdateAvailable {
+                    snapshot,
+                    current: "6.0.0 (snapshot 41)".to_string(),
+                }
+            }
         }
     }
 }
@@ -158,6 +189,12 @@ enum UserIntent {
     Retry,
     /// "Close" was clicked: close the window.
     Close,
+    /// "Update" was clicked (or the countdown expired): start the update.
+    StartUpdate,
+    /// "Skip" was clicked: launch the installed version without updating.
+    SkipUpdate,
+    /// "Cancel" was clicked on the update prompt: close the launcher.
+    CancelUpdate,
 }
 
 pub struct LauncherApp {
@@ -168,6 +205,17 @@ pub struct LauncherApp {
     cancel_flag: Arc<AtomicBool>,
     launch_after: Option<std::time::Instant>,
     logo: Option<TextureHandle>,
+    /// Bundled JIPipe icons (light + dark); `None` if the PNGs failed to
+    /// decode (rows/buttons then render without icons).
+    icons: Option<theme::IconTextures>,
+    /// The snapshot awaiting the user's decision on the update prompt (used
+    /// to start the download and to restore the prompt after a cancel).
+    pending_snapshot: Option<api::SnapshotInfo>,
+    /// When the update countdown expires (`None`: not running).
+    countdown_deadline: Option<std::time::Instant>,
+    /// Whether the countdown may still auto-start updates in this session
+    /// (`false` after the user cancelled a download — no cancel loops).
+    countdown_armed: bool,
     /// Preview mode: no update-check worker, plus in-window controls to
     /// switch states, themes and launch mode (for inspecting the UI without
     /// triggering a real download).
@@ -183,6 +231,7 @@ impl LauncherApp {
         let cancel_flag = Arc::new(AtomicBool::new(false));
 
         let logo = load_logo_texture(&ctx);
+        let icons = theme::IconTextures::load(&ctx);
 
         // In mockup mode we deliberately do NOT spawn the worker, so no
         // network call happens and the UI stays on a chosen static state.
@@ -198,6 +247,10 @@ impl LauncherApp {
             cancel_flag,
             launch_after: None,
             logo,
+            icons,
+            pending_snapshot: None,
+            countdown_deadline: None,
+            countdown_armed: true,
             mockup,
             mockup_theme: MockupTheme::FollowSystem,
             mockup_selected: MockupState::Checking,
@@ -226,6 +279,10 @@ impl LauncherApp {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             launch_after: None,
             logo: None,
+            icons: None,
+            pending_snapshot: None,
+            countdown_deadline: None,
+            countdown_armed: true,
             mockup: false,
             mockup_theme: MockupTheme::FollowSystem,
             mockup_selected: MockupState::from_state(&state),
@@ -499,7 +556,191 @@ impl LauncherApp {
                     );
                     UserIntent::None
                 }
+                GuiState::UpdateAvailable { snapshot, current } => {
+                    self.draw_update_prompt(ui, snapshot, current, brightness)
+                }
             }
+    }
+
+    /// One icon + text row of the update prompt.
+    fn prompt_info_row(
+        ui: &mut egui::Ui,
+        icon: widgets::Icon,
+        text: &str,
+        palette: theme::Palette,
+        icons: Option<&theme::IconSet>,
+    ) {
+        ui.horizontal(|ui| {
+            if let Some(icons) = icons {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                ui.painter().image(
+                    icons.get(icon).id(),
+                    rect,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                ui.add_space(2.0);
+            }
+            ui.label(text);
+        });
+    }
+
+    /// The "A new update is available" prompt: version info rows, an
+    /// auto-update checkbox and the Cancel / Skip / Update button row.
+    ///
+    /// Arming: the countdown starts on the first render of the prompt (while
+    /// auto-update is on and not session-disarmed) — this covers both the
+    /// real flow and mockup mode uniformly.
+    fn draw_update_prompt(
+        &mut self,
+        ui: &mut egui::Ui,
+        snapshot: &api::SnapshotInfo,
+        current: &str,
+        brightness: theme::Brightness,
+    ) -> UserIntent {
+        let palette = brightness.palette();
+
+        if self.countdown_deadline.is_none()
+            && self.config.auto_update
+            && self.countdown_armed
+        {
+            self.countdown_deadline =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(COUNTDOWN_SECS));
+        }
+
+        let mut intent = UserIntent::None;
+
+        // Info rows sit left-aligned in a centered column (mockup layout).
+        let icons = self.icons.as_ref().map(|i| i.set(brightness));
+        let avail = ui.available_rect_before_wrap();
+        let col_w = 420.0_f32.min(avail.width());
+        let col = egui::Rect::from_min_max(
+            egui::pos2(avail.center().x - col_w / 2.0, avail.min.y),
+            egui::pos2(avail.center().x + col_w / 2.0, avail.max.y),
+        );
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(col), |ui| {
+            ui.heading("A new update is available");
+            ui.add_space(18.0);
+
+            Self::prompt_info_row(
+                ui,
+                widgets::Icon::Info,
+                &format!("The current version is {} {}", theme::PRODUCT_NAME, current),
+                palette,
+                icons,
+            );
+            ui.add_space(6.0);
+            Self::prompt_info_row(
+                ui,
+                widgets::Icon::DownloadCircle,
+                &format!(
+                    "You can update to {} {}",
+                    theme::PRODUCT_NAME, snapshot.version
+                ),
+                palette,
+                icons,
+            );
+            ui.add_space(6.0);
+            if let Some(url) = &snapshot.changelog_url {
+                // Preparation for work item #3: rendered only once the CMS
+                // ships the URL.
+                ui.horizontal(|ui| {
+                    if let Some(icons) = icons {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                        ui.painter().image(
+                            icons.get(widgets::Icon::Search).id(),
+                            rect,
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        ui.add_space(2.0);
+                    }
+                    ui.label("Read more about the update ");
+                    ui.hyperlink_to("here", url);
+                });
+            }
+            ui.add_space(10.0);
+
+            let mut checked = self.config.auto_update;
+            let checkbox_label = format!("Automatically update {}", theme::PRODUCT_NAME);
+            let response = widgets::checkbox(ui, &mut checked, &checkbox_label);
+            if response.changed() {
+                self.config.auto_update = checked;
+                if !self.mockup {
+                    let _ = self.config.save();
+                }
+                if checked {
+                    if self.countdown_armed {
+                        self.countdown_deadline = Some(
+                            std::time::Instant::now()
+                                + std::time::Duration::from_secs(COUNTDOWN_SECS),
+                        );
+                    }
+                } else {
+                    self.countdown_deadline = None;
+                }
+            }
+        });
+
+        // Button row pinned to the bottom of the body band (mockup layout):
+        // Cancel on the far left, Skip + Update on the right.
+        let icons = self.icons.as_ref().map(|i| i.set(brightness));
+        // Icons are only drawn when the bundled PNGs loaded; `button` skips
+        // the glyph otherwise (label-only buttons).
+        let icon_cancel = icons.map(|_| widgets::Icon::Close);
+        let icon_update = icons.map(|_| widgets::Icon::DownloadCircle);
+        let icon_skip = icons.map(|_| widgets::Icon::Gear);
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.add_space(12.0);
+            let update_label = match countdown_remaining(
+                self.countdown_deadline,
+                std::time::Instant::now(),
+            ) {
+                Some(n) => format!("Update ({n}s)"),
+                None => "Update".to_string(),
+            };
+            ui.horizontal(|ui| {
+                if widgets::button(
+                    ui,
+                    icon_cancel,
+                    "Cancel",
+                    widgets::ButtonStyle::Secondary,
+                    icons,
+                )
+                .clicked()
+                {
+                    intent = UserIntent::CancelUpdate;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::button(
+                        ui,
+                        icon_update,
+                        &update_label,
+                        widgets::ButtonStyle::Primary,
+                        icons,
+                    )
+                    .clicked()
+                    {
+                        intent = UserIntent::StartUpdate;
+                    }
+                    if widgets::button(
+                        ui,
+                        icon_skip,
+                        "Skip",
+                        widgets::ButtonStyle::Secondary,
+                        icons,
+                    )
+                    .clicked()
+                    {
+                        intent = UserIntent::SkipUpdate;
+                    }
+                });
+            });
+        });
+
+        intent
     }
 
     /// Restart the update-check worker after a failed run.
@@ -712,6 +953,13 @@ impl LauncherApp {
                 ProgressMessage::UpdateFailed(msg) => {
                     self.state = GuiState::UpdateFailed(msg.clone());
                 }
+                ProgressMessage::UpdateAvailable { snapshot, current } => {
+                    self.pending_snapshot = Some(snapshot.clone());
+                    self.state = GuiState::UpdateAvailable {
+                        snapshot: snapshot.clone(),
+                        current: current.clone(),
+                    };
+                }
             }
             ctx.request_repaint();
         }
@@ -728,6 +976,11 @@ impl eframe::App for LauncherApp {
         }
 
         self.poll_messages(ctx);
+
+        // Countdown expiry: when the prompt is up and the deadline passed,
+        // start the update as if the user had clicked Update.
+        let countdown_fired = matches!(self.state, GuiState::UpdateAvailable { .. })
+            && countdown_remaining(self.countdown_deadline, std::time::Instant::now()) == Some(0);
 
         if let Some(deadline) = self.launch_after {
             if std::time::Instant::now() >= deadline {
@@ -754,13 +1007,49 @@ impl eframe::App for LauncherApp {
 
         let state = self.state.clone();
         let brightness = theme::brightness_of(ctx.system_theme());
-        let intent = egui::CentralPanel::default()
+        let mut intent = egui::CentralPanel::default()
             .show(ctx, |ui| self.draw_body(ui, &state, brightness))
             .inner;
+
+        if countdown_fired {
+            intent = UserIntent::StartUpdate;
+        }
+
+        // Keep the countdown ticking: wake the loop at the next second
+        // boundary so the label counts down without user input.
+        if let Some(remaining) = countdown_remaining(self.countdown_deadline, std::time::Instant::now()) {
+            if let Some(deadline) = self.countdown_deadline {
+                let frac = deadline.saturating_duration_since(std::time::Instant::now());
+                ctx.request_repaint_after(
+                    std::time::Duration::from_nanos(frac.subsec_nanos() as u64).max(
+                        std::time::Duration::from_millis(1),
+                    ),
+                );
+                let _ = remaining;
+            }
+        }
 
         match intent {
             UserIntent::Retry => self.retry(ctx),
             UserIntent::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            UserIntent::StartUpdate => {
+                // The download worker is wired up by the worker split (the
+                // update flow lands there); for now the prompt is left and
+                // the download screen shows.
+                self.countdown_deadline = None;
+                if let Some(snapshot) = self.pending_snapshot.clone() {
+                    self.state = GuiState::Downloading {
+                        version: snapshot.version,
+                        downloaded: 0,
+                        total: 0,
+                        speed_bps: 0.0,
+                    };
+                }
+            }
+            UserIntent::SkipUpdate => {
+                // Launch wiring lands with the worker split (Task 7).
+            }
+            UserIntent::CancelUpdate => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             UserIntent::None => {}
         }
     }
@@ -1062,6 +1351,21 @@ fn spawn_worker(
     });
 }
 
+/// Seconds until the update countdown expires (`None`: not running).
+/// Rounds up (1.5 s left → 2), so the button never shows a stale "0s" while
+/// time remains.
+pub const COUNTDOWN_SECS: u64 = 5;
+
+fn countdown_remaining(
+    deadline: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<u64> {
+    deadline.map(|d| {
+        let remaining = d.saturating_duration_since(now);
+        remaining.as_secs_f64().ceil() as u64
+    })
+}
+
 fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{} B", bytes)
@@ -1154,6 +1458,147 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn countdown_remaining_counts_down_and_expires() {
+        let now = std::time::Instant::now();
+        assert_eq!(countdown_remaining(None, now), None);
+        assert_eq!(
+            countdown_remaining(Some(now + std::time::Duration::from_millis(1500)), now),
+            Some(2)
+        );
+        assert_eq!(countdown_remaining(Some(now), now), Some(0));
+        assert_eq!(
+            countdown_remaining(Some(now - std::time::Duration::from_secs(3)), now),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn render_prompt_shows_heading_versions_and_controls() {
+        let shapes = render_shapes(
+            MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+            egui::Theme::Light,
+        );
+        for needle in [
+            "A new update is available",
+            "The current version is JIPipe",
+            "You can update to JIPipe",
+            "Automatically update JIPipe",
+            "Update (5s)",
+            "Skip",
+            "Cancel",
+        ] {
+            assert!(
+                all_text(&shapes).iter().any(|t| t.contains(needle)),
+                "missing: {needle} in {:?}",
+                all_text(&shapes)
+            );
+        }
+    }
+
+    #[test]
+    fn render_prompt_shows_changelog_row_only_with_url() {
+        // MockupState::UpdateAvailable carries changelog_url: Some(...) → the
+        // row (and its "here" hyperlink) render:
+        let shapes = render_shapes(
+            MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+            egui::Theme::Light,
+        );
+        assert!(
+            all_text(&shapes)
+                .iter()
+                .any(|t| t.contains("Read more about the update"))
+        );
+        assert!(all_text(&shapes).iter().any(|t| t == "here"));
+        // The same state with changelog_url: None (old CMS) renders neither:
+        let GuiState::UpdateAvailable { mut snapshot, current } =
+            MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)")
+        else {
+            panic!("expected UpdateAvailable state")
+        };
+        snapshot.changelog_url = None;
+        let shapes = render_shapes(
+            GuiState::UpdateAvailable { snapshot, current },
+            egui::Theme::Light,
+        );
+        assert!(
+            !all_text(&shapes)
+                .iter()
+                .any(|t| t.contains("Read more about the update")),
+            "texts: {:?}",
+            all_text(&shapes)
+        );
+    }
+
+    #[test]
+    fn render_prompt_update_button_paints_primary_fill() {
+        let shapes = render_shapes(
+            MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+            egui::Theme::Light,
+        );
+        assert!(rect_fills(&shapes).contains(&theme::LIGHT.primary_fill));
+    }
+
+    #[test]
+    fn prompt_arms_countdown_on_first_render_when_auto_update_is_on() {
+        // Entering the prompt (fresh app, auto_update defaults true, armed)
+        // must start the 5 s countdown so the button reads "Update (5s)".
+        let (mut app, _tx) = LauncherApp::new_with_channel_for_testing(
+            MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+        );
+        assert!(app.countdown_deadline.is_none(), "not armed before render");
+        let ctx = egui::Context::default();
+        // Render through `ctx.run` like `render_shapes`: egui requires a
+        // running pass before any layout call.
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
+        ));
+        ctx.run(input, |ctx| {
+            let state = app.state.clone();
+            let _ = egui::CentralPanel::default().show(ctx, |ui| {
+                app.draw_body(ui, &state, theme::Brightness::Light);
+            });
+        });
+        assert!(app.countdown_deadline.is_some(), "armed on first render");
+        // A second render must NOT re-arm (deadline unchanged).
+        let deadline = app.countdown_deadline;
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
+        ));
+        ctx.run(input, |ctx| {
+            let state = app.state.clone();
+            let _ = egui::CentralPanel::default().show(ctx, |ui| {
+                app.draw_body(ui, &state, theme::Brightness::Light);
+            });
+        });
+        assert_eq!(app.countdown_deadline, deadline, "no re-arm on re-render");
+    }
+
+    #[test]
+    fn prompt_does_not_arm_countdown_when_auto_update_is_disabled() {
+        let (mut app, _tx) = LauncherApp::new_with_channel_for_testing(
+            MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+        );
+        app.config.auto_update = false;
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
+        ));
+        ctx.run(input, |ctx| {
+            let state = app.state.clone();
+            let _ = egui::CentralPanel::default().show(ctx, |ui| {
+                app.draw_body(ui, &state, theme::Brightness::Light);
+            });
+        });
+        assert!(app.countdown_deadline.is_none());
     }
 
     #[test]
@@ -1504,7 +1949,8 @@ mod tests {
         labels.sort_unstable();
         labels.dedup();
         assert_eq!(labels.len(), total, "each mockup state needs a distinct label");
-        assert_eq!(MockupState::ALL.len(), 9);
+        assert_eq!(MockupState::ALL.len(), 10);
+        assert!(MockupState::ALL.contains(&MockupState::UpdateAvailable));
     }
 
     #[test]

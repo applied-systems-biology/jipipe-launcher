@@ -10,7 +10,7 @@
 //! The launcher follows the OS theme and re-applies it whenever the system
 //! theme changes.
 
-use egui::{Color32, FontId, TextStyle, Visuals};
+use egui::{Color32, FontId, TextureHandle, TextStyle, Visuals};
 
 /// Brightness of the active JIPipe style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +107,117 @@ pub const PRODUCT_VARIANT: Option<&str> = None;
 pub fn darker(color: Color32) -> Color32 {
     let f = |c: u8| ((c as f32 * 0.7).trunc()) as u8;
     Color32::from_rgb(f(color.r()), f(color.g()), f(color.b()))
+}
+
+/// The five bundled JIPipe icons for one brightness tone (16 px, pre-tinted
+/// by JIPipe itself — `packaging/icons/light-16/` pairs with [`LIGHT`],
+/// `dark-16/` with [`DARK`]; see `packaging/icons/README.md` for provenance).
+pub struct IconSet {
+    pub info: TextureHandle,
+    pub download: TextureHandle,
+    pub search: TextureHandle,
+    pub close: TextureHandle,
+    pub gear: TextureHandle,
+}
+
+impl IconSet {
+    pub fn get(&self, icon: crate::widgets::Icon) -> &TextureHandle {
+        match icon {
+            crate::widgets::Icon::Info => &self.info,
+            crate::widgets::Icon::DownloadCircle => &self.download,
+            crate::widgets::Icon::Search => &self.search,
+            crate::widgets::Icon::Close => &self.close,
+            crate::widgets::Icon::Gear => &self.gear,
+        }
+    }
+}
+
+/// Both icon tones, loaded once; the brightness picks the set at draw time
+/// (the launcher follows the live system theme).
+pub struct IconTextures {
+    pub light: IconSet,
+    pub dark: IconSet,
+}
+
+fn load_icon_texture(
+    ctx: &egui::Context,
+    name: &str,
+    bytes: &[u8],
+) -> Option<TextureHandle> {
+    let rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    Some(ctx.load_texture(name, color, egui::TextureOptions::LINEAR))
+}
+
+impl IconTextures {
+    /// Decode all bundled icons; `None` if any PNG fails (the UI then omits
+    /// the icons, like the logo).
+    pub fn load(ctx: &egui::Context) -> Option<IconTextures> {
+        macro_rules! set {
+            ($tone:literal) => {
+                IconSet {
+                    info: load_icon_texture(
+                        ctx,
+                        concat!("icon-info-", $tone),
+                        include_bytes!(concat!(
+                            "../packaging/icons/",
+                            $tone,
+                            "-16/circle-info.png"
+                        )),
+                    )?,
+                    download: load_icon_texture(
+                        ctx,
+                        concat!("icon-download-", $tone),
+                        include_bytes!(concat!(
+                            "../packaging/icons/",
+                            $tone,
+                            "-16/download.png"
+                        )),
+                    )?,
+                    search: load_icon_texture(
+                        ctx,
+                        concat!("icon-search-", $tone),
+                        include_bytes!(concat!(
+                            "../packaging/icons/",
+                            $tone,
+                            "-16/search.png"
+                        )),
+                    )?,
+                    close: load_icon_texture(
+                        ctx,
+                        concat!("icon-close-", $tone),
+                        include_bytes!(concat!(
+                            "../packaging/icons/",
+                            $tone,
+                            "-16/close-tab.png"
+                        )),
+                    )?,
+                    gear: load_icon_texture(
+                        ctx,
+                        concat!("icon-gear-", $tone),
+                        include_bytes!(concat!(
+                            "../packaging/icons/",
+                            $tone,
+                            "-16/gear.png"
+                        )),
+                    )?,
+                }
+            };
+        }
+        Some(IconTextures {
+            light: set!("light"),
+            dark: set!("dark"),
+        })
+    }
+
+    /// The set matching the given brightness.
+    pub fn set(&self, brightness: Brightness) -> &IconSet {
+        match brightness {
+            Brightness::Light => &self.light,
+            Brightness::Dark => &self.dark,
+        }
+    }
 }
 
 /// Pick the brightness from an egui theme (e.g. `Context::system_theme()`).
@@ -260,6 +371,24 @@ mod tests {
         assert_eq!(DARK.primary_text, Color32::WHITE);
         assert_eq!(LIGHT.brand_blue, Color32::from_rgb(0x65, 0xA4, 0xE3));
         assert_eq!(DARK.brand_blue, LIGHT.brand_blue);
+    }
+
+    #[test]
+    fn icons_load_in_both_tones() {
+        let ctx = egui::Context::default();
+        let icons = IconTextures::load(&ctx).expect("bundled JIPipe icons must decode");
+        use crate::widgets::Icon;
+        // 16x16 textures, distinct per glyph, distinct per tone.
+        assert_eq!(icons.light.get(Icon::Info).size_vec2(), egui::vec2(16.0, 16.0));
+        assert_ne!(
+            icons.light.get(Icon::Info).id(),
+            icons.light.get(Icon::Gear).id()
+        );
+        assert_ne!(
+            icons.light.get(Icon::Info).id(),
+            icons.dark.get(Icon::Info).id(),
+            "light/dark sets must be separate textures"
+        );
     }
 
     #[test]

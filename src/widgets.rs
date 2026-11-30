@@ -10,77 +10,22 @@
 use crate::theme;
 use egui::{Color32, CornerRadius, FontId, pos2, vec2, Pos2, Rect, Response, Stroke, Ui};
 
-/// Line-art icons painted with egui primitives (no icon font, no new
-/// dependency). All icons stroke-draw themselves inside `rect`.
+/// Names of the bundled JIPipe icons (16 px PNGs in
+/// `packaging/icons/{light,dark}-16/`, loaded as textures by
+/// [`theme::IconTextures`] — see `packaging/icons/README.md` for the mapping
+/// to the JIPipe icon resources).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
-    /// Circled "i".
+    /// Circled "i" (`circle-info.png`).
     Info,
-    /// Circled down arrow (download).
+    /// Circled down arrow (`download.png`).
     DownloadCircle,
-    /// Magnifier.
+    /// Magnifier (`search.png`).
     Search,
-    /// Two crossed lines (close/cancel).
+    /// Gray × (`close-tab.png`).
     Close,
-    /// Gear (settings / skip-with-configuration in the update prompt).
+    /// Gear (`gear.png`).
     Gear,
-}
-
-impl Icon {
-    pub fn paint(self, painter: &egui::Painter, rect: Rect, color: Color32) {
-        let stroke = Stroke::new(1.5, color);
-        let c = rect.center();
-        let s = rect.width().min(rect.height()); // side length
-        let r = s / 2.0 - 1.0;
-
-        match self {
-            Icon::Info => {
-                painter.circle_stroke(c, r, stroke);
-                painter.circle_filled(c + vec2(0.0, -0.5 * r), 1.1, color);
-                painter.line_segment(
-                    [c + vec2(0.0, -0.05 * r), c + vec2(0.0, 0.55 * r)],
-                    stroke,
-                );
-            }
-            Icon::DownloadCircle => {
-                painter.circle_stroke(c, r, stroke);
-                painter.line_segment(
-                    [c + vec2(0.0, -0.45 * r), c + vec2(0.0, 0.35 * r)],
-                    stroke,
-                );
-                painter.line_segment(
-                    [c + vec2(-0.3 * r, 0.05 * r), c + vec2(0.0, 0.35 * r)],
-                    stroke,
-                );
-                painter.line_segment(
-                    [c + vec2(0.3 * r, 0.05 * r), c + vec2(0.0, 0.35 * r)],
-                    stroke,
-                );
-            }
-            Icon::Search => {
-                let lens_center = c + vec2(-0.12 * s, -0.12 * s);
-                painter.circle_stroke(lens_center, 0.3 * s, stroke);
-                painter.line_segment(
-                    [c + vec2(0.08 * s, 0.08 * s), c + vec2(0.4 * s, 0.4 * s)],
-                    stroke,
-                );
-            }
-            Icon::Close => {
-                let h = 0.32 * s;
-                painter.line_segment([c - vec2(h, h), c + vec2(h, h)], stroke);
-                painter.line_segment([c - vec2(h, -h), c + vec2(h, -h)], stroke);
-            }
-            Icon::Gear => {
-                painter.circle_stroke(c, 0.34 * s, stroke);
-                painter.circle_filled(c, 0.09 * s, color);
-                for i in 0..8 {
-                    let angle = std::f32::consts::TAU * (i as f32) / 8.0;
-                    let dir = vec2(angle.cos(), angle.sin());
-                    painter.line_segment([c + 0.34 * s * dir, c + 0.48 * s * dir], stroke);
-                }
-            }
-        }
-    }
 }
 
 /// Visual variant of a [`button`].
@@ -101,17 +46,23 @@ fn palette_of(ui: &Ui) -> theme::Palette {
     }
 }
 
-/// A JIPipe-styled button with an optional painted icon.
+/// A JIPipe-styled button with an optional bundled icon.
 ///
 /// Height 26, 12 px horizontal padding, corner radius
 /// [`theme::BUTTON_CORNER_RADIUS`]; hover/pressed fill is the base fill
 /// passed through [`theme::darker`] (Java `Color.darker()`), matching
 /// `JIPipeDesktopRoundedButtonUI`.
-pub fn button(ui: &mut Ui, icon: Option<Icon>, label: &str, style: ButtonStyle) -> Response {
+pub fn button(
+    ui: &mut Ui,
+    icon: Option<Icon>,
+    label: &str,
+    style: ButtonStyle,
+    icons: Option<&theme::IconSet>,
+) -> Response {
     let p = palette_of(ui);
-    let (fill, stroke_color, text_color, icon_color) = match style {
-        ButtonStyle::Secondary => (p.button_background, p.border, p.text, p.muted),
-        ButtonStyle::Primary => (p.primary_fill, p.primary_fill, p.primary_text, p.primary_text),
+    let (fill, stroke_color, text_color) = match style {
+        ButtonStyle::Secondary => (p.button_background, p.border, p.text),
+        ButtonStyle::Primary => (p.primary_fill, p.primary_fill, p.primary_text),
     };
 
     let galley = ui.painter().layout_no_wrap(
@@ -135,8 +86,11 @@ pub fn button(ui: &mut Ui, icon: Option<Icon>, label: &str, style: ButtonStyle) 
     } else {
         fill
     };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(theme::BUTTON_CORNER_RADIUS), interact_fill);
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(theme::BUTTON_CORNER_RADIUS),
+        interact_fill,
+    );
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(theme::BUTTON_CORNER_RADIUS),
@@ -145,11 +99,17 @@ pub fn button(ui: &mut Ui, icon: Option<Icon>, label: &str, style: ButtonStyle) 
     );
 
     let mut x = rect.left() + h_pad;
-    if let Some(icon) = icon {
-        icon.paint(
-            &ui.painter().clone(),
-            Rect::from_min_size(pos2(x, rect.center().y - icon_size / 2.0), vec2(icon_size, icon_size)),
-            icon_color,
+    if let (Some(icon), Some(icons)) = (icon, icons) {
+        // The bundled PNGs are pre-tinted for the active tone; draw them
+        // unmultiplied-white (no extra tint).
+        ui.painter().image(
+            icons.get(icon).id(),
+            Rect::from_min_size(
+                pos2(x, rect.center().y - icon_size / 2.0),
+                vec2(icon_size, icon_size),
+            ),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
         );
         x += icon_size + icon_gap;
     }
@@ -288,11 +248,13 @@ mod tests {
     #[test]
     fn primary_button_paints_highlighted_fill() {
         let shapes = widget_shapes(theme::Brightness::Light, |ui| {
+            let icons = theme::IconTextures::load(&ui.ctx().clone()).unwrap();
             button(
                 ui,
                 Some(Icon::DownloadCircle),
                 "Update (5s)",
                 ButtonStyle::Primary,
+                Some(icons.set(theme::Brightness::Light)),
             );
         });
         assert!(
@@ -310,7 +272,14 @@ mod tests {
     #[test]
     fn secondary_button_paints_white_fill_and_border() {
         let shapes = widget_shapes(theme::Brightness::Light, |ui| {
-            button(ui, Some(Icon::Close), "Cancel", ButtonStyle::Secondary);
+            let icons = theme::IconTextures::load(&ui.ctx().clone()).unwrap();
+            button(
+                ui,
+                Some(Icon::Close),
+                "Cancel",
+                ButtonStyle::Secondary,
+                Some(icons.set(theme::Brightness::Light)),
+            );
         });
         assert!(rect_fills(&shapes).contains(&theme::LIGHT.button_background));
         assert!(
