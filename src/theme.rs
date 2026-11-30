@@ -33,6 +33,13 @@ pub struct Palette {
     pub hyperlink: Color32,
     pub extreme_bg: Color32,
     pub progress_fill: Color32,
+    /// Fill of the JIPipe primary button
+    /// (`parameter-action/highlighted` in figcraft-library-jipipe).
+    pub primary_fill: Color32,
+    /// Text/icon color on the primary button (black/white by fill luminance).
+    pub primary_text: Color32,
+    /// The JIPipe brand blue (`brand/blue`; identical in both styles).
+    pub brand_blue: Color32,
 }
 
 /// The built-in "JIPipe Light" palette: defaults of
@@ -49,6 +56,9 @@ pub const LIGHT: Palette = Palette {
     hyperlink: Color32::from_rgb(0x67, 0xA5, 0xE0),
     extreme_bg: Color32::from_rgb(0xDF, 0xE1, 0xE5),
     progress_fill: Color32::from_rgb(0xA0, 0xBD, 0xF8),
+    primary_fill: Color32::from_rgb(0xC4, 0xD6, 0xFB),
+    primary_text: Color32::from_rgb(0x00, 0x00, 0x00),
+    brand_blue: Color32::from_rgb(0x65, 0xA4, 0xE3),
 };
 
 /// The built-in "JIPipe Dark" palette: values of the shipped
@@ -65,6 +75,9 @@ pub const DARK: Palette = Palette {
     hyperlink: Color32::from_rgb(0x34, 0x59, 0xA3),
     extreme_bg: Color32::from_rgb(0x39, 0x3B, 0x40),
     progress_fill: Color32::from_rgb(0xA0, 0xBD, 0xF8),
+    primary_fill: Color32::from_rgb(0x21, 0x28, 0x37),
+    primary_text: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    brand_blue: Color32::from_rgb(0x65, 0xA4, 0xE3),
 };
 
 /// Corner radius of buttons/fields in JIPipe's Modern theme (px).
@@ -75,6 +88,26 @@ pub const FONT_NORMAL: f32 = 12.0;
 pub const FONT_SMALL: f32 = 11.0;
 /// JIPipe style `font-size-huge`, used for headings.
 pub const FONT_HUGE: f32 = 16.0;
+/// Size of the launcher's brand wordmark ("JIPipe") in the header. The
+/// figcraft token ramp caps at huge 16, but the wordmark is a brand asset
+/// (the mockup renders it several times the body size), so it gets its own
+/// size outside the ramp.
+pub const FONT_WORDMARK: f32 = 30.0;
+
+/// The JIPipe product name as shown in the UI. Work item #6 runs the
+/// launcher on the snapshot channel under the standard name; work item #3
+/// flips this to the release-channel naming (e.g. "JIPipe Volvox").
+pub const PRODUCT_NAME: &str = "JIPipe";
+/// Optional product variant rendered as a small subscript under the
+/// wordmark. `None` until work item #3 introduces the release channels.
+pub const PRODUCT_VARIANT: Option<&str> = None;
+
+/// Java's `Color.darker()` (`JIPipeDesktopRoundedButtonUI` hover/pressed
+/// derivation): every channel multiplied by 0.7, truncated toward zero.
+pub fn darker(color: Color32) -> Color32 {
+    let f = |c: u8| ((c as f32 * 0.7).trunc()) as u8;
+    Color32::from_rgb(f(color.r()), f(color.g()), f(color.b()))
+}
 
 /// Pick the brightness from an egui theme (e.g. `Context::system_theme()`).
 /// Defaults to light when the theme is unknown.
@@ -203,6 +236,33 @@ mod tests {
     }
 
     #[test]
+    fn darker_matches_java_color_darker() {
+        // Java `Color.darker()` multiplies every channel by 0.7 and truncates.
+        // LIGHT primary #c4d6fb → #8995af ; DARK primary #212837 → #171c26
+        assert_eq!(
+            darker(Color32::from_rgb(0xC4, 0xD6, 0xFB)),
+            Color32::from_rgb(0x89, 0x95, 0xAF)
+        );
+        assert_eq!(
+            darker(Color32::from_rgb(0x21, 0x28, 0x37)),
+            Color32::from_rgb(0x17, 0x1C, 0x26)
+        );
+        assert_eq!(darker(Color32::BLACK), Color32::BLACK);
+    }
+
+    #[test]
+    fn palettes_carry_primary_and_brand_tokens() {
+        // figcraft-library-jipipe: parameter-action/highlighted (primary button
+        // fill), foreground picked by the fill's luminance, and brand/blue.
+        assert_eq!(LIGHT.primary_fill, Color32::from_rgb(0xC4, 0xD6, 0xFB));
+        assert_eq!(LIGHT.primary_text, Color32::BLACK);
+        assert_eq!(DARK.primary_fill, Color32::from_rgb(0x21, 0x28, 0x37));
+        assert_eq!(DARK.primary_text, Color32::WHITE);
+        assert_eq!(LIGHT.brand_blue, Color32::from_rgb(0x65, 0xA4, 0xE3));
+        assert_eq!(DARK.brand_blue, LIGHT.brand_blue);
+    }
+
+    #[test]
     fn light_palette_matches_jipipe_light_defaults() {
         assert_eq!(LIGHT.window_background, Color32::from_rgb(0xEB, 0xEC, 0xF0));
         assert_eq!(LIGHT.panel_background, Color32::from_rgb(0xFF, 0xFF, 0xFF));
@@ -218,6 +278,9 @@ mod tests {
         assert_eq!(LIGHT.hyperlink, Color32::from_rgb(0x67, 0xA5, 0xE0));
         assert_eq!(LIGHT.extreme_bg, Color32::from_rgb(0xDF, 0xE1, 0xE5));
         assert_eq!(LIGHT.progress_fill, Color32::from_rgb(0xA0, 0xBD, 0xF8));
+        assert_eq!(LIGHT.primary_fill, Color32::from_rgb(0xC4, 0xD6, 0xFB));
+        assert_eq!(LIGHT.primary_text, Color32::BLACK);
+        assert_eq!(LIGHT.brand_blue, Color32::from_rgb(0x65, 0xA4, 0xE3));
     }
 
     #[test]
@@ -233,6 +296,9 @@ mod tests {
         assert_eq!(DARK.hyperlink, Color32::from_rgb(0x34, 0x59, 0xA3));
         assert_eq!(DARK.extreme_bg, Color32::from_rgb(0x39, 0x3B, 0x40));
         assert_eq!(DARK.progress_fill, Color32::from_rgb(0xA0, 0xBD, 0xF8));
+        assert_eq!(DARK.primary_fill, Color32::from_rgb(0x21, 0x28, 0x37));
+        assert_eq!(DARK.primary_text, Color32::WHITE);
+        assert_eq!(DARK.brand_blue, Color32::from_rgb(0x65, 0xA4, 0xE3));
     }
 
     #[test]
