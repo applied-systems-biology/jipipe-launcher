@@ -54,7 +54,7 @@ fn main() {
     }
 
     // Mockup mode uses a taller window to fit the control strip.
-    let size = if mockup { gui::MOCKUP_WINDOW_SIZE } else { [480.0, 320.0] };
+    let size = if mockup { gui::MOCKUP_WINDOW_SIZE } else { gui::WINDOW_SIZE };
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size(size)
         .with_min_inner_size(size)

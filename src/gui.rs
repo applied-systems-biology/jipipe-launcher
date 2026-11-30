@@ -248,28 +248,104 @@ impl LauncherApp {
         brightness: theme::Brightness,
     ) -> UserIntent {
         let palette = brightness.palette();
+        let mut intent = UserIntent::None;
 
-        ui.vertical_centered(|ui| {
-            // Vertical budget is tight: the window is a fixed 480x320 and the
-            // Error state stacks a wrapping message plus two buttons. Spacing
-            // and the logo are kept compact so every state fits without
-            // clipping the footer.
-            ui.add_space(8.0);
+        ui.vertical(|ui| {
+            self.draw_header(ui, brightness);
 
+            // The state content occupies the band between the header and a
+            // footer line reserved at the bottom edge, centered both ways
+            // (the mockup centers the status block in the window body).
+            // Note: `Ui::cursor()` is open-ended in vertical layouts (its
+            // max.y is infinite), so the finite remaining rect must come
+            // from `available_rect_before_wrap()`.
+            let reserved_footer = 26.0;
+            let avail = ui.available_rect_before_wrap();
+            let band = egui::Rect::from_min_max(
+                avail.min,
+                egui::pos2(avail.max.x, avail.max.y - reserved_footer),
+            );
+            intent = ui
+                .allocate_new_ui(egui::UiBuilder::new().max_rect(band), |ui| {
+                    // Fixed upper-middle placement (mockup proportions): the
+                    // content flows below the header, horizontally centered.
+                    // (`centered_and_justified` cannot be used here: it
+                    // main-justifies every widget and only allows one.)
+                    ui.add_space(64.0);
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                        self.draw_content(ui, state, brightness)
+                    })
+                    .inner
+                })
+                .inner;
+
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                self.draw_footer(ui, brightness);
+            });
+        });
+
+        intent
+    }
+
+    /// Header chrome: 48 px logo + the product wordmark (with an optional
+    /// variant subscript), top-left as in the design mockup.
+    fn draw_header(&self, ui: &mut egui::Ui, brightness: theme::Brightness) {
+        let palette = brightness.palette();
+        ui.horizontal(|ui| {
             if let Some(logo) = &self.logo {
                 ui.add_sized(
                     egui::vec2(48.0, 48.0),
                     egui::Image::from_texture(logo).max_size(egui::vec2(48.0, 48.0)),
                 );
-                ui.add_space(8.0);
+                ui.add_space(10.0);
             }
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new(theme::PRODUCT_NAME)
+                        .size(theme::FONT_WORDMARK)
+                        .color(palette.text),
+                );
+                if let Some(variant) = theme::PRODUCT_VARIANT {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        ui.label(
+                            egui::RichText::new(variant)
+                                .size(theme::FONT_SMALL)
+                                .color(palette.muted),
+                        );
+                    });
+                }
+            });
+        });
+    }
 
-            ui.heading("JIPipe Launcher");
-            ui.add_space(14.0);
+    /// Footer chrome: the launch mode line, small + muted, at the bottom.
+    fn draw_footer(&self, ui: &mut egui::Ui, brightness: theme::Brightness) {
+        let palette = brightness.palette();
+        let mode_text = match self.mode {
+            LaunchMode::Jipipe => "Mode: JIPipe",
+            LaunchMode::Imagej => "Mode: ImageJ/Fiji",
+        };
+        ui.label(egui::RichText::new(mode_text).color(palette.muted).small());
+    }
 
-            let intent = match state {
+    /// The per-state content, centered within the body band.
+    ///
+    /// Pure-ish: it only mutates `self` via the cancel flag (a lightweight
+    /// atomic) and returns the user intent for the caller to act on. Keeping
+    /// the retry/close side effects out of here lets tests (and mockup mode)
+    /// render any state headlessly.
+    fn draw_content(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &GuiState,
+        brightness: theme::Brightness,
+    ) -> UserIntent {
+        let palette = brightness.palette();
+
+        match state {
                 GuiState::Checking => {
-                    ui.label("Checking for latest snapshot...");
+                    ui.heading("Checking for latest snapshot...");
                     ui.add_space(10.0);
                     ui.spinner();
                     UserIntent::None
@@ -280,7 +356,7 @@ impl LauncherApp {
                     total,
                     speed_bps,
                 } => {
-                    ui.label(format!("Downloading JIPipe {}", version));
+                    ui.heading(format!("Downloading JIPipe {}", version));
                     ui.add_space(10.0);
                     if *total > 0 {
                         let frac = (*downloaded as f32 / *total as f32).clamp(0.0, 1.0);
@@ -329,7 +405,7 @@ impl LauncherApp {
                 } => {
                     // Launcher self-update: like Downloading but fully
                     // automatic — no Cancel button (Global Constraint 1).
-                    ui.label(format!("Updating launcher to {}…", version));
+                    ui.heading(format!("Updating launcher to {}…", version));
                     ui.add_space(10.0);
                     if *total > 0 {
                         let frac = (*downloaded as f32 / *total as f32).clamp(0.0, 1.0);
@@ -367,23 +443,23 @@ impl LauncherApp {
                     UserIntent::None
                 }
                 GuiState::Extracting(version) => {
-                    ui.label(format!("Installing JIPipe {}...", version));
+                    ui.heading(format!("Installing JIPipe {}...", version));
                     ui.add_space(10.0);
                     ui.add(egui::ProgressBar::new(0.5).animate(true).fill(palette.progress_fill));
                     UserIntent::None
                 }
                 GuiState::Launching(version) => {
-                    ui.label(format!("Launching JIPipe {}...", version));
+                    ui.heading(format!("Launching JIPipe {}...", version));
                     UserIntent::None
                 }
                 GuiState::OfflineMode(version) => {
-                    ui.label("Offline mode");
+                    ui.heading("Offline mode");
                     ui.add_space(10.0);
                     ui.label(format!("Launching installed version {}", version));
                     UserIntent::None
                 }
                 GuiState::UpToDate(version) => {
-                    ui.label(format!("JIPipe {} is up to date.", version));
+                    ui.heading(format!("JIPipe {} is up to date.", version));
                     ui.add_space(10.0);
                     ui.label("Launching...");
                     UserIntent::None
@@ -423,22 +499,7 @@ impl LauncherApp {
                     );
                     UserIntent::None
                 }
-            };
-
-            ui.add_space(20.0);
-
-            let mode_text = match self.mode {
-                LaunchMode::Jipipe => "Mode: JIPipe",
-                LaunchMode::Imagej => "Mode: ImageJ/Fiji",
-            };
-            ui.label(
-                egui::RichText::new(mode_text)
-                    .color(palette.muted)
-                    .small(),
-            );
-
-            intent
-        }).inner
+            }
     }
 
     /// Restart the update-check worker after a failed run.
@@ -705,9 +766,12 @@ impl eframe::App for LauncherApp {
     }
 }
 
-/// Window size used in mockup mode (taller than the normal 480x320 so the
-/// control strip fits).
-pub const MOCKUP_WINDOW_SIZE: [f32; 2] = [480.0, 380.0];
+/// Window size used in normal mode (taller than the old 480x320 so the
+/// update prompt fits: header, info rows, checkbox and button row).
+pub const WINDOW_SIZE: [f32; 2] = [520.0, 420.0];
+/// Window size used in mockup mode (the normal window plus the height of
+/// the control strip).
+pub const MOCKUP_WINDOW_SIZE: [f32; 2] = [WINDOW_SIZE[0], WINDOW_SIZE[1] + MOCKUP_STRIP_HEIGHT];
 /// Height of the mockup control strip.
 pub const MOCKUP_STRIP_HEIGHT: f32 = 44.0;
 
@@ -1056,6 +1120,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn probe_render_texts() {
+        for state in [
+            GuiState::Checking,
+            GuiState::Error("Something went wrong".to_string()),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_theme(egui::Theme::Light);
+            let brightness = theme::brightness_of(Some(egui::Theme::Light));
+            theme::apply(&ctx, brightness);
+            let mut app = LauncherApp::new_for_testing(state.clone());
+            let shown = state.clone();
+            let mut input = egui::RawInput::default();
+            input.system_theme = Some(egui::Theme::Light);
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
+            ));
+            let full = ctx.run(input, |ctx| {
+                let _ = egui::CentralPanel::default().show(ctx, |ui| {
+                    app.draw_body(ui, &shown, brightness);
+                });
+            });
+            eprintln!("=== state {:?}", state);
+            for (i, cs) in full.shapes.iter().enumerate() {
+                if let egui::Shape::Text(t) = &cs.shape {
+                    eprintln!(
+                        "SHAPE{i} TEXT clip={:?} pos={:?} text={:?}",
+                        cs.clip_rect,
+                        t.pos,
+                        t.galley.text()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_format_duration_seconds() {
         assert_eq!(format_duration(0.4), "0s");
         assert_eq!(format_duration(45.9), "45s");
@@ -1216,10 +1317,10 @@ mod tests {
         let mut input = egui::RawInput::default();
         input.system_theme = Some(system_theme);
         // Match the launcher's fixed window size so the centered widgets are
-        // within the visible area (mirrors the real 480x320 window).
+        // within the visible area (mirrors the real window).
         input.screen_rect = Some(egui::Rect::from_min_size(
             egui::pos2(0.0, 0.0),
-            egui::vec2(480.0, 320.0),
+            egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
         ));
         let full = ctx.run(input, |ctx| {
             let _ = egui::CentralPanel::default().show(ctx, |ui| {
@@ -1553,12 +1654,17 @@ mod tests {
     }
 
     #[test]
-    fn render_heading_uses_jipipe_huge_font_size() {
+    fn render_chrome_uses_wordmark_and_heading_sizes() {
         let shapes = render_shapes(GuiState::Checking, egui::Theme::Light);
         assert_eq!(
-            text_section_font_size(&shapes, "JIPipe Launcher"),
+            text_section_font_size(&shapes, "JIPipe"),
+            Some(theme::FONT_WORDMARK),
+            "the header wordmark must use the brand wordmark size"
+        );
+        assert_eq!(
+            text_section_font_size(&shapes, "Checking for latest snapshot..."),
             Some(theme::FONT_HUGE),
-            "the heading must use JIPipe's huge (16pt) font size"
+            "state headings must use JIPipe's huge (16pt) font size"
         );
     }
 
