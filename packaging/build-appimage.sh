@@ -18,11 +18,17 @@ mkdir -p "$APPDIR/usr/share/icons/hicolor/256x256/apps"
 cp packaging/appimage/jipipe-launcher.png "$APPDIR/usr/share/icons/hicolor/256x256/apps/jipipe-launcher.png"
 cp packaging/appimage/jipipe-launcher.png "$APPDIR/jipipe-launcher.png"
 
-# Download appimagetool if not present
-if [ ! -f appimagetool ]; then
-    echo "Downloading appimagetool ..."
-    curl -L --fail -o appimagetool "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
-    chmod +x appimagetool
+# appimagetool is baked into the CI base image; the download below is the
+# fallback for local runs outside CI.
+if command -v appimagetool >/dev/null 2>&1; then
+    APPIMAGETOOL=appimagetool
+else
+    if [ ! -f appimagetool ]; then
+        echo "Downloading appimagetool ..."
+        curl -L --fail -o appimagetool "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+        chmod +x appimagetool
+    fi
+    APPIMAGETOOL=./appimagetool
 fi
 
 # In Docker containers /dev/fuse is often unavailable.
@@ -30,6 +36,6 @@ fi
 export APPIMAGE_EXTRACT_AND_RUN=1
 export ARCH=x86_64
 
-./appimagetool "$APPDIR" jipipe-launcher-linux-x64.AppImage
+"$APPIMAGETOOL" "$APPDIR" jipipe-launcher-linux-x64.AppImage
 
 rm -rf "$APPDIR"
