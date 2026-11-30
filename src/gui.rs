@@ -325,18 +325,13 @@ impl LauncherApp {
         ui.vertical(|ui| {
             self.draw_header(ui, brightness);
 
-            // The state content occupies the band between the header and a
-            // footer line reserved at the bottom edge, centered both ways
-            // (the mockup centers the status block in the window body).
-            // Note: `Ui::cursor()` is open-ended in vertical layouts (its
-            // max.y is infinite), so the finite remaining rect must come
-            // from `available_rect_before_wrap()`.
-            let reserved_footer = 26.0;
+            // The state content occupies the band below the header, down to
+            // the window bottom (bottom-pinned bars/button rows add their
+            // own margin). Note: `Ui::cursor()` is open-ended in vertical
+            // layouts (its max.y is infinite), so the finite remaining rect
+            // must come from `available_rect_before_wrap()`.
             let avail = ui.available_rect_before_wrap();
-            let band = egui::Rect::from_min_max(
-                avail.min,
-                egui::pos2(avail.max.x, avail.max.y - reserved_footer),
-            );
+            let band = egui::Rect::from_min_max(avail.min, egui::pos2(avail.max.x, avail.max.y));
             intent = ui
                 .allocate_new_ui(egui::UiBuilder::new().max_rect(band), |ui| {
                     // Fixed upper-middle placement (mockup proportions): the
@@ -350,11 +345,6 @@ impl LauncherApp {
                     .inner
                 })
                 .inner;
-
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                ui.add_space(8.0);
-                self.draw_footer(ui, brightness);
-            });
         });
 
         intent
@@ -393,16 +383,6 @@ impl LauncherApp {
                 });
             });
         });
-    }
-
-    /// Footer chrome: the launch mode line, small + muted, at the bottom.
-    fn draw_footer(&self, ui: &mut egui::Ui, brightness: theme::Brightness) {
-        let palette = brightness.palette();
-        let mode_text = match self.mode {
-            LaunchMode::Jipipe => "Mode: JIPipe",
-            LaunchMode::Imagej => "Mode: ImageJ/Fiji",
-        };
-        ui.label(egui::RichText::new(mode_text).color(palette.muted).small());
     }
 
     /// The per-state content, centered within the body band.
@@ -2324,7 +2304,7 @@ mod tests {
     }
 
     #[test]
-    fn render_error_state_uses_jipipe_danger_and_muted() {
+    fn render_error_state_uses_jipipe_danger() {
         let shapes = render_shapes(
             GuiState::Error("Something went wrong".to_string()),
             egui::Theme::Light,
@@ -2335,11 +2315,12 @@ mod tests {
             Some(theme::LIGHT.danger),
             "the 'Error' heading must use the JIPipe danger color"
         );
-        // The mode footer uses JIPipe's muted color, not egui's gray.
-        assert_eq!(
-            text_section_color(&shapes, "Mode: JIPipe"),
-            Some(theme::LIGHT.muted),
-            "the mode footer must use the JIPipe muted color"
+        // No mode footer: the launcher ships compile-time-switched variants
+        // (work item #3), so a runtime "Mode: …" label makes no sense.
+        assert!(
+            text_section_color(&shapes, "Mode: JIPipe").is_none()
+                && text_section_color(&shapes, "Mode: ImageJ/Fiji").is_none(),
+            "the mode footer must be gone"
         );
     }
 
@@ -2429,10 +2410,10 @@ mod tests {
         assert!(fills.contains(&theme::DARK.progress_fill));
         // …but the dark track color.
         assert!(fills.contains(&theme::DARK.extreme_bg));
-        // And the muted footer switches to the dark muted color.
+        // And the wordmark switches to the dark foreground color.
         assert_eq!(
-            text_section_color(&shapes, "Mode: JIPipe"),
-            Some(theme::DARK.muted)
+            text_section_color(&shapes, "JIPipe"),
+            Some(theme::DARK.text)
         );
     }
 
@@ -2591,9 +2572,9 @@ mod tests {
             "dark selection must paint the dark progress-bar track (fills: {fills:?})"
         );
         assert_eq!(
-            text_section_color(&shapes, "Mode: JIPipe"),
-            Some(theme::DARK.muted),
-            "footer must use the dark muted color"
+            text_section_color(&shapes, "JIPipe"),
+            Some(theme::DARK.text),
+            "the wordmark must use the dark foreground color"
         );
     }
 
