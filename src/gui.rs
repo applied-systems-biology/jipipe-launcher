@@ -940,7 +940,22 @@ impl LauncherApp {
                     self.state = GuiState::Error(e.clone());
                 }
                 ProgressMessage::Cancelled => {
-                    self.state = GuiState::Error("Download cancelled".to_string());
+                    // A cancelled download returns to the prompt (if the
+                    // update is still pending) with the countdown disarmed
+                    // for this session — cancelling must not auto-restart
+                    // the same download.
+                    if let Some(snapshot) = self.pending_snapshot.clone() {
+                        let current = self
+                            .config
+                            .installed_version
+                            .clone()
+                            .unwrap_or_default();
+                        self.countdown_armed = false;
+                        self.countdown_deadline = None;
+                        self.state = GuiState::UpdateAvailable { snapshot, current };
+                    } else {
+                        self.state = GuiState::Error("Download cancelled".to_string());
+                    }
                 }
                 ProgressMessage::UpdatingLauncher(version) => {
                     self.state = GuiState::UpdatingLauncher {
@@ -1033,21 +1048,41 @@ impl eframe::App for LauncherApp {
             UserIntent::Retry => self.retry(ctx),
             UserIntent::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             UserIntent::StartUpdate => {
-                // The download worker is wired up by the worker split (the
-                // update flow lands there); for now the prompt is left and
-                // the download screen shows.
                 self.countdown_deadline = None;
                 if let Some(snapshot) = self.pending_snapshot.clone() {
+                    // Fresh channel + cancel flag: the old worker (check
+                    // phase) is done; the old flag may still be set from a
+                    // cancelled run.
+                    let (tx, rx) = mpsc::channel();
+                    self.rx = rx;
+                    self.cancel_flag = Arc::new(AtomicBool::new(false));
+                    let version = snapshot.version.clone();
                     self.state = GuiState::Downloading {
-                        version: snapshot.version,
+                        version,
                         downloaded: 0,
                         total: 0,
                         speed_bps: 0.0,
                     };
+                    spawn_download_worker(tx, ctx.clone(), snapshot, self.cancel_flag.clone());
                 }
             }
             UserIntent::SkipUpdate => {
-                // Launch wiring lands with the worker split (Task 7).
+                // Launch the installed version without updating.
+                let version = self
+                    .config
+                    .installed_version
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string());
+                self.state = GuiState::Launching(version.clone());
+                if let Err(e) = launcher::launch(self.mode) {
+                    self.state = GuiState::Error(format!("Failed to launch: {}", e));
+                } else {
+                    self.config.installed_version = Some(version);
+                    self.config.installed_path = Some(instance::get_instance_dir());
+                    self.config.last_checked = Some(now_iso8601());
+                    let _ = self.config.save();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
             UserIntent::CancelUpdate => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             UserIntent::None => {}
@@ -1240,95 +1275,39 @@ fn spawn_worker(
                     }
                 });
 
+                let instance_installed = instance::is_instance_installed();
                 let needs_update = config
                     .installed_version
                     .as_ref()
                     .map(|v| v != &snapshot.version)
                     .unwrap_or(true);
 
-                if !needs_update && instance::is_instance_installed() {
+                if should_prompt_update(
+                    config.installed_version.as_deref(),
+                    &snapshot.version,
+                    instance_installed,
+                ) {
+                    // Update available and an instance exists: hand the
+                    // decision to the update prompt and stop. The GUI starts
+                    // the download phase (spawn_download_worker) on demand.
+                    send_progress(
+                        &tx,
+                        &ctx,
+                        ProgressMessage::UpdateAvailable {
+                            snapshot,
+                            current: config.installed_version.clone().unwrap_or_default(),
+                        },
+                    );
+                    return;
+                }
+
+                if !needs_update && instance_installed {
                     send_progress(&tx, &ctx, ProgressMessage::UpToDate(snapshot.version));
                     return;
                 }
 
-                let download_info = match api::select_platform_download(&snapshot.downloads) {
-                    Some(d) => d.clone(),
-                    None => {
-                        send_progress(
-                            &tx,
-                            &ctx,
-                            ProgressMessage::Error(
-                                "No compatible download found for your platform".to_string(),
-                            ),
-                        );
-                        return;
-                    }
-                };
-
-                send_progress(
-                    &tx,
-                    &ctx,
-                    ProgressMessage::Downloading(snapshot.version.clone()),
-                );
-                let archive_path = std::env::temp_dir().join(format!(
-                    "jipipe-snapshot-{}.{}",
-                    snapshot.version.replace(' ', "-"),
-                    if cfg!(target_os = "linux") {
-                        "tar.gz"
-                    } else {
-                        "zip"
-                    }
-                ));
-
-                match download::download_with_mirror(
-                    &download_info,
-                    &archive_path,
-                    |downloaded, total, speed_bps| {
-                        send_progress(
-                            &tx,
-                            &ctx,
-                            ProgressMessage::DownloadProgress(DownloadProgress {
-                                downloaded,
-                                total,
-                                speed_bps,
-                            }),
-                        );
-                    },
-                    &cancel_flag,
-                ) {
-                    Ok(_result) => {
-                        send_progress(
-                            &tx,
-                            &ctx,
-                            ProgressMessage::Extracting(snapshot.version.clone()),
-                        );
-                        match instance::install_instance(&archive_path) {
-                            Ok(_path) => {
-                                let _ = std::fs::remove_file(&archive_path);
-                                send_progress(&tx, &ctx, ProgressMessage::Done(snapshot.version));
-                            }
-                            Err(e) => {
-                                let _ = std::fs::remove_file(&archive_path);
-                                send_progress(
-                                    &tx,
-                                    &ctx,
-                                    ProgressMessage::Error(format!("Installation failed: {}", e)),
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        if cancel_flag.load(Ordering::Relaxed) {
-                            send_progress(&tx, &ctx, ProgressMessage::Cancelled);
-                        } else {
-                            send_progress(
-                                &tx,
-                                &ctx,
-                                ProgressMessage::Error(format!("Download failed: {}", e)),
-                            );
-                        }
-                    }
-                }
+                // First run (nothing installed yet): install without asking.
+                download_worker_body(&tx, &ctx, &snapshot, &cancel_flag);
             }
             Err(api_err) => {
                 if instance::is_instance_installed() {
@@ -1349,6 +1328,105 @@ fn spawn_worker(
             }
         }
     });
+}
+
+/// True when the launcher must ask the user before updating: the fetched
+/// version differs from the installed one **and** an instance is actually
+/// installed (a first run auto-installs without a prompt).
+fn should_prompt_update(installed: Option<&str>, latest: &str, instance_installed: bool) -> bool {
+    installed.map(|v| v != latest).unwrap_or(true) && instance_installed
+}
+
+/// The JIPipe download → extract → install phase, as a worker-thread body.
+///
+/// Runs inline (first run, from the check worker) or on its own thread
+/// ([`spawn_download_worker`], started by the update prompt).
+fn download_worker_body(
+    tx: &Sender<ProgressMessage>,
+    ctx: &egui::Context,
+    snapshot: &api::SnapshotInfo,
+    cancel_flag: &Arc<AtomicBool>,
+) {
+    let download_info = match api::select_platform_download(&snapshot.downloads) {
+        Some(d) => d.clone(),
+        None => {
+            send_progress(
+                tx,
+                ctx,
+                ProgressMessage::Error(
+                    "No compatible download found for your platform".to_string(),
+                ),
+            );
+            return;
+        }
+    };
+
+    send_progress(tx, ctx, ProgressMessage::Downloading(snapshot.version.clone()));
+    let archive_path = std::env::temp_dir().join(format!(
+        "jipipe-snapshot-{}.{}",
+        snapshot.version.replace(' ', "-"),
+        if cfg!(target_os = "linux") {
+            "tar.gz"
+        } else {
+            "zip"
+        }
+    ));
+
+    match download::download_with_mirror(
+        &download_info,
+        &archive_path,
+        |downloaded, total, speed_bps| {
+            send_progress(
+                tx,
+                ctx,
+                ProgressMessage::DownloadProgress(DownloadProgress {
+                    downloaded,
+                    total,
+                    speed_bps,
+                }),
+            );
+        },
+        cancel_flag,
+    ) {
+        Ok(_result) => {
+            send_progress(tx, ctx, ProgressMessage::Extracting(snapshot.version.clone()));
+            match instance::install_instance(&archive_path) {
+                Ok(_path) => {
+                    let _ = std::fs::remove_file(&archive_path);
+                    send_progress(tx, ctx, ProgressMessage::Done(snapshot.version.clone()));
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&archive_path);
+                    send_progress(
+                        tx,
+                        ctx,
+                        ProgressMessage::Error(format!("Installation failed: {}", e)),
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            if cancel_flag.load(Ordering::Relaxed) {
+                send_progress(tx, ctx, ProgressMessage::Cancelled);
+            } else {
+                send_progress(
+                    tx,
+                    ctx,
+                    ProgressMessage::Error(format!("Download failed: {}", e)),
+                );
+            }
+        }
+    }
+}
+
+/// Start the JIPipe download phase on its own worker thread (update prompt).
+fn spawn_download_worker(
+    tx: Sender<ProgressMessage>,
+    ctx: egui::Context,
+    snapshot: api::SnapshotInfo,
+    cancel_flag: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || download_worker_body(&tx, &ctx, &snapshot, &cancel_flag));
 }
 
 /// Seconds until the update countdown expires (`None`: not running).
@@ -1599,6 +1677,81 @@ mod tests {
             });
         });
         assert!(app.countdown_deadline.is_none());
+    }
+
+    #[test]
+    fn should_prompt_update_truth_table() {
+        assert!(should_prompt_update(
+            Some("6.0.0 (snapshot 1)"),
+            "6.0.0 (snapshot 2)",
+            true
+        ));
+        // Up to date:
+        assert!(!should_prompt_update(
+            Some("6.0.0 (snapshot 2)"),
+            "6.0.0 (snapshot 2)",
+            true
+        ));
+        // First run: auto-install, no prompt:
+        assert!(!should_prompt_update(None, "6.0.0 (snapshot 2)", false));
+        // Config version set but instance dir gone: no prompt, auto-install path:
+        assert!(!should_prompt_update(
+            Some("6.0.0 (snapshot 1)"),
+            "6.0.0 (snapshot 2)",
+            false
+        ));
+    }
+
+    #[test]
+    fn cancelled_download_returns_to_prompt_without_countdown() {
+        let (mut app, tx) = LauncherApp::new_with_channel_for_testing(GuiState::Checking);
+        let ctx = egui::Context::default();
+        let snapshot = MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)");
+        let GuiState::UpdateAvailable { snapshot, .. } = snapshot else {
+            panic!()
+        };
+        tx.send(ProgressMessage::UpdateAvailable {
+            snapshot,
+            current: "6.0.0 (snapshot 41)".into(),
+        })
+        .unwrap();
+        app.poll_messages(&ctx);
+        // Arming happens on the first render of the prompt (Task 6 ruling).
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
+        ));
+        ctx.run(input, |ctx| {
+            let state = app.state.clone();
+            let _ = egui::CentralPanel::default().show(ctx, |ui| {
+                app.draw_body(ui, &state, theme::Brightness::Light);
+            });
+        });
+        assert!(
+            app.countdown_deadline.is_some(),
+            "armed while auto_update defaults true"
+        );
+        tx.send(ProgressMessage::Cancelled).unwrap();
+        app.poll_messages(&ctx);
+        assert!(matches!(app.state, GuiState::UpdateAvailable { .. }));
+        assert!(
+            !app.countdown_armed && app.countdown_deadline.is_none(),
+            "no re-arm after cancel"
+        );
+        // And a re-render must NOT re-arm the countdown after the cancel.
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
+        ));
+        ctx.run(input, |ctx| {
+            let state = app.state.clone();
+            let _ = egui::CentralPanel::default().show(ctx, |ui| {
+                app.draw_body(ui, &state, theme::Brightness::Light);
+            });
+        });
+        assert!(app.countdown_deadline.is_none(), "stays disarmed");
     }
 
     #[test]
