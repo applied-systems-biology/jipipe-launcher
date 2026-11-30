@@ -89,10 +89,9 @@ pub const FONT_SMALL: f32 = 11.0;
 /// JIPipe style `font-size-huge`, used for headings.
 pub const FONT_HUGE: f32 = 16.0;
 /// Size of the launcher's brand wordmark ("JIPipe") in the header. The
-/// figcraft token ramp caps at huge 16, but the wordmark is a brand asset
-/// (the mockups render it at several times the body size), so it gets its
-/// own size outside the ramp.
-pub const FONT_WORDMARK: f32 = 42.0;
+/// figcraft token ramp caps at huge 16, but the wordmark is a brand asset:
+/// the mockups render it at ≈ 0.7× the 100 px logo, hence 64.
+pub const FONT_WORDMARK: f32 = 64.0;
 
 /// The JIPipe product name as shown in the UI. Work item #6 runs the
 /// launcher on the snapshot channel under the standard name; work item #3

@@ -279,13 +279,15 @@ impl LauncherApp {
     /// Like [`Self::new_for_testing`], but also returns a live [`Sender`]
     /// feeding the app's receiver, so tests can drive the state machine
     /// through [`Self::poll_messages`]. `icons` is injectable — pass `None`
-    /// for the label-only fallback.
+    /// for the label-only fallback. The logo loads like in production (the
+    /// header lockup renders in every state).
     #[cfg(test)]
     fn new_with_channel_for_testing(
         state: GuiState,
         icons: Option<theme::IconTextures>,
     ) -> (Self, Sender<ProgressMessage>) {
         let (tx, rx) = mpsc::channel();
+        let logo = load_logo_texture(&egui::Context::default());
         let app = Self {
             config: Config::default(),
             mode: LaunchMode::Jipipe,
@@ -293,7 +295,7 @@ impl LauncherApp {
             rx,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             launch_after: None,
-            logo: None,
+            logo,
             icons,
             pending_snapshot: None,
             countdown_deadline: None,
@@ -358,9 +360,17 @@ impl LauncherApp {
         let palette = brightness.palette();
         ui.horizontal(|ui| {
             if let Some(logo) = &self.logo {
-                ui.add_sized(
-                    egui::vec2(96.0, 96.0),
-                    egui::Image::from_texture(logo).max_size(egui::vec2(96.0, 96.0)),
+                // Painted via `painter.image` (like the icons) rather than
+                // the Image widget: the handle is already decoded in memory,
+                // and the widget's texture-loader path would defer/pend the
+                // first draw.
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(100.0, 100.0), egui::Sense::hover());
+                ui.painter().image(
+                    logo.id(),
+                    rect,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
                 );
                 ui.add_space(14.0);
             }
@@ -702,7 +712,9 @@ impl LauncherApp {
             ui.add_space(6.0);
             if let Some(url) = &snapshot.changelog_url {
                 // Preparation for work item #3: rendered only once the CMS
-                // ships the URL.
+                // ships the URL. Tight word spacing between the label and
+                // the link (a trailing label space would stack with the
+                // widget spacing into a visible padding gap).
                 ui.horizontal(|ui| {
                     if let Some(icons) = row_icons {
                         let (rect, _) =
@@ -713,9 +725,9 @@ impl LauncherApp {
                             Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                             Color32::WHITE,
                         );
-                        ui.add_space(2.0);
                     }
-                    ui.label("Read more about the update ");
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label("Read more about the update");
                     ui.hyperlink_to("here", url);
                 });
             }
@@ -2010,8 +2022,10 @@ mod tests {
         }
     }
 
-    /// Rect sizes of every drawn icon (a textured mesh quad) — used to
-    /// assert icons are drawn at their native sizes, never scaled.
+    /// Rect sizes of every drawn icon/logo (a textured mesh quad or a
+    /// textured path — egui's Image widget paints rounded textures as
+    /// paths) — used to assert icons are drawn at their native sizes, never
+    /// scaled.
     fn image_rect_sizes(shapes: &[egui::epaint::ClippedShape]) -> Vec<(f32, f32)> {
         shapes
             .iter()
@@ -2019,6 +2033,11 @@ mod tests {
                 // Icons are drawn via `Painter::image` → a textured quad mesh.
                 egui::Shape::Mesh(mesh) if !mesh.vertices.is_empty() => {
                     let r = mesh.calc_bounds();
+                    Some((r.width(), r.height()))
+                }
+                // The Image widget paints rounded textures as paths.
+                egui::Shape::Path(p) => {
+                    let r = p.visual_bounding_rect();
                     Some((r.width(), r.height()))
                 }
                 _ => None,
@@ -2039,9 +2058,12 @@ mod tests {
         // …and the button row the 16 px set (cancel, skip, update).
         let buttons = sizes.iter().filter(|s| *s == &(16.0, 16.0)).count();
         assert!(buttons >= 3, "expected >=3 16px button icons, got {sizes:?}");
-        // Nothing is scaled to an in-between size.
+        // Nothing is scaled to an in-between size (the 100 px header logo is
+        // the only other legitimate size).
         assert!(
-            sizes.iter().all(|s| *s == (16.0, 16.0) || *s == (24.0, 24.0)),
+            sizes
+                .iter()
+                .all(|s| *s == (16.0, 16.0) || *s == (24.0, 24.0) || *s == (100.0, 100.0)),
             "icons must be drawn 1:1, got {sizes:?}"
         );
     }
@@ -2090,6 +2112,62 @@ mod tests {
         );
         assert!(text_section_color(&shapes, "Cancel").is_some());
         assert!(all_text(&shapes).iter().any(|t| t == "50.0%"));
+    }
+
+    #[test]
+    fn header_lockup_matches_mockup_proportions() {
+        let shapes = render_shapes(GuiState::Checking, egui::Theme::Light);
+        // The mockup renders the wordmark nearly logo-height (ratio ≈ 0.7):
+        // a 100 px logo carries a 64 px wordmark.
+        assert_eq!(
+            text_section_font_size(&shapes, "JIPipe"),
+            Some(64.0),
+            "the wordmark must use the mockup proportion"
+        );
+        let sizes = image_rect_sizes(&shapes);
+        assert!(
+            sizes.contains(&(100.0, 100.0)),
+            "the logo must be drawn 100x100 (got {sizes:?})"
+        );
+    }
+
+    #[test]
+    fn changelog_link_sits_tight_after_the_label() {
+        let shapes = render_shapes(
+            MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+            egui::Theme::Light,
+        );
+        // The label must not carry a trailing space (it stacked with the
+        // widget spacing into a visible padding gap before "here").
+        assert!(
+            !all_text(&shapes).iter().any(|t| t.ends_with("update ")),
+            "the changelog label must not end with a space (texts: {:?})",
+            all_text(&shapes)
+        );
+        // And the word gap to the link stays a normal space width (≤ 8 px).
+        let label_end = shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Read more about the update" => {
+                    Some(t.pos.x + t.galley.rect.width())
+                }
+                _ => None,
+            })
+            .next()
+            .expect("changelog label must render");
+        let here_start = shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text() == "here" => Some(t.pos.x),
+                _ => None,
+            })
+            .next()
+            .expect("'here' link must render");
+        let gap = here_start - label_end;
+        assert!(
+            (0.0..=8.0).contains(&gap),
+            "the gap between the label and 'here' must be a word space, got {gap:.1}px"
+        );
     }
 
     #[test]
