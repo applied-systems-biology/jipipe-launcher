@@ -26,6 +26,8 @@ pub enum Icon {
     Close,
     /// Gear (`gear.png`).
     Gear,
+    /// Circular reload arrow (`reload.png`) — Error screen Retry.
+    Reload,
 }
 
 /// Visual variant of a [`button`].
@@ -70,10 +72,11 @@ pub fn button(
         FontId::proportional(theme::FONT_NORMAL),
         text_color,
     );
-    let height = 26.0;
+    let height = 28.0;
     let h_pad = 12.0;
-    let icon_size = 13.0;
-    let icon_gap = 6.0;
+    // Buttons bundle the 16 px icon set and draw it 1:1 (never scaled).
+    let icon_size = 16.0;
+    let icon_gap = 8.0;
     let mut width = 2.0 * h_pad + galley.size().x;
     if icon.is_some() {
         width += icon_size + icon_gap;
@@ -254,7 +257,7 @@ mod tests {
                 Some(Icon::DownloadCircle),
                 "Update (5s)",
                 ButtonStyle::Primary,
-                Some(icons.set(theme::Brightness::Light)),
+                Some(icons.set(theme::Brightness::Light, theme::IconSize::Button)),
             );
         });
         assert!(
@@ -278,7 +281,7 @@ mod tests {
                 Some(Icon::Close),
                 "Cancel",
                 ButtonStyle::Secondary,
-                Some(icons.set(theme::Brightness::Light)),
+                Some(icons.set(theme::Brightness::Light, theme::IconSize::Button)),
             );
         });
         assert!(rect_fills(&shapes).contains(&theme::LIGHT.button_background));

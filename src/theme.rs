@@ -90,9 +90,9 @@ pub const FONT_SMALL: f32 = 11.0;
 pub const FONT_HUGE: f32 = 16.0;
 /// Size of the launcher's brand wordmark ("JIPipe") in the header. The
 /// figcraft token ramp caps at huge 16, but the wordmark is a brand asset
-/// (the mockup renders it several times the body size), so it gets its own
-/// size outside the ramp.
-pub const FONT_WORDMARK: f32 = 30.0;
+/// (the mockups render it at several times the body size), so it gets its
+/// own size outside the ramp.
+pub const FONT_WORDMARK: f32 = 42.0;
 
 /// The JIPipe product name as shown in the UI. Work item #6 runs the
 /// launcher on the snapshot channel under the standard name; work item #3
@@ -109,18 +109,30 @@ pub fn darker(color: Color32) -> Color32 {
     Color32::from_rgb(f(color.r()), f(color.g()), f(color.b()))
 }
 
-/// The five bundled JIPipe icons for one brightness tone (16 px, pre-tinted
-/// by JIPipe itself — `packaging/icons/light-16/` pairs with [`LIGHT`],
-/// `dark-16/` with [`DARK`]; see `packaging/icons/README.md` for provenance).
+/// Draw size of a bundled icon. Icons are shipped per size and drawn 1:1 —
+/// never scaled (user decision, work item #6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IconSize {
+    /// 16 px — buttons.
+    Button,
+    /// 24 px — info/list rows.
+    List,
+}
+
+/// The bundled JIPipe icons for one brightness tone and one size
+/// (`packaging/icons/{light,dark}-{16,24}/`; see
+/// `packaging/icons/README.md` for provenance).
 pub struct IconSet {
     pub info: TextureHandle,
     pub download: TextureHandle,
     pub search: TextureHandle,
     pub close: TextureHandle,
     pub gear: TextureHandle,
+    pub reload: TextureHandle,
 }
 
 impl IconSet {
+    #[allow(dead_code)] // set-level access is part of the asset API; callers use IconTextures::get
     pub fn get(&self, icon: crate::widgets::Icon) -> &TextureHandle {
         match icon {
             crate::widgets::Icon::Info => &self.info,
@@ -128,15 +140,18 @@ impl IconSet {
             crate::widgets::Icon::Search => &self.search,
             crate::widgets::Icon::Close => &self.close,
             crate::widgets::Icon::Gear => &self.gear,
+            crate::widgets::Icon::Reload => &self.reload,
         }
     }
 }
 
-/// Both icon tones, loaded once; the brightness picks the set at draw time
-/// (the launcher follows the live system theme).
+/// Both icon tones at both sizes, loaded once; brightness and draw size pick
+/// the texture at draw time (the launcher follows the live system theme).
 pub struct IconTextures {
-    pub light: IconSet,
-    pub dark: IconSet,
+    light_button: IconSet,
+    dark_button: IconSet,
+    light_list: IconSet,
+    dark_list: IconSet,
 }
 
 fn load_icon_texture(
@@ -154,68 +169,71 @@ impl IconTextures {
     /// Decode all bundled icons; `None` if any PNG fails (the UI then omits
     /// the icons, like the logo).
     pub fn load(ctx: &egui::Context) -> Option<IconTextures> {
+        // `close-tab.png` has no 24 px variant in JIPipe's icon set (it is a
+        // button-only glyph), so the list set reuses nothing — it simply
+        // carries the five row/button glyphs that exist at 24 px. `get` for
+        // `Icon::Close` at `IconSize::List` falls back to the 16 px texture.
         macro_rules! set {
-            ($tone:literal) => {
+            ($tone:literal, $size:literal, $close:expr) => {
                 IconSet {
                     info: load_icon_texture(
                         ctx,
-                        concat!("icon-info-", $tone),
+                        concat!("icon-info-", $tone, "-", $size),
                         include_bytes!(concat!(
-                            "../packaging/icons/",
-                            $tone,
-                            "-16/circle-info.png"
+                            "../packaging/icons/", $tone, "-", $size, "/circle-info.png"
                         )),
                     )?,
                     download: load_icon_texture(
                         ctx,
-                        concat!("icon-download-", $tone),
+                        concat!("icon-download-", $tone, "-", $size),
                         include_bytes!(concat!(
-                            "../packaging/icons/",
-                            $tone,
-                            "-16/download.png"
+                            "../packaging/icons/", $tone, "-", $size, "/download.png"
                         )),
                     )?,
                     search: load_icon_texture(
                         ctx,
-                        concat!("icon-search-", $tone),
+                        concat!("icon-search-", $tone, "-", $size),
                         include_bytes!(concat!(
-                            "../packaging/icons/",
-                            $tone,
-                            "-16/search.png"
+                            "../packaging/icons/", $tone, "-", $size, "/search.png"
                         )),
                     )?,
                     close: load_icon_texture(
                         ctx,
-                        concat!("icon-close-", $tone),
-                        include_bytes!(concat!(
-                            "../packaging/icons/",
-                            $tone,
-                            "-16/close-tab.png"
-                        )),
+                        concat!("icon-close-", $tone, "-", $size),
+                        $close,
                     )?,
                     gear: load_icon_texture(
                         ctx,
-                        concat!("icon-gear-", $tone),
+                        concat!("icon-gear-", $tone, "-", $size),
                         include_bytes!(concat!(
-                            "../packaging/icons/",
-                            $tone,
-                            "-16/gear.png"
+                            "../packaging/icons/", $tone, "-", $size, "/gear.png"
+                        )),
+                    )?,
+                    reload: load_icon_texture(
+                        ctx,
+                        concat!("icon-reload-", $tone, "-", $size),
+                        include_bytes!(concat!(
+                            "../packaging/icons/", $tone, "-", $size, "/reload.png"
                         )),
                     )?,
                 }
             };
         }
         Some(IconTextures {
-            light: set!("light"),
-            dark: set!("dark"),
+            light_button: set!("light", "16", include_bytes!("../packaging/icons/light-16/close-tab.png")),
+            dark_button: set!("dark", "16", include_bytes!("../packaging/icons/dark-16/close-tab.png")),
+            light_list: set!("light", "24", include_bytes!("../packaging/icons/light-16/close-tab.png")),
+            dark_list: set!("dark", "24", include_bytes!("../packaging/icons/dark-16/close-tab.png")),
         })
     }
 
-    /// The set matching the given brightness.
-    pub fn set(&self, brightness: Brightness) -> &IconSet {
-        match brightness {
-            Brightness::Light => &self.light,
-            Brightness::Dark => &self.dark,
+    /// The set matching the given brightness and draw size.
+    pub fn set(&self, brightness: Brightness, size: IconSize) -> &IconSet {
+        match (brightness, size) {
+            (Brightness::Light, IconSize::Button) => &self.light_button,
+            (Brightness::Dark, IconSize::Button) => &self.dark_button,
+            (Brightness::Light, IconSize::List) => &self.light_list,
+            (Brightness::Dark, IconSize::List) => &self.dark_list,
         }
     }
 }
@@ -305,15 +323,22 @@ pub fn apply(ctx: &egui::Context, brightness: Brightness) {
     });
 }
 
-/// Decode the bundled launcher brand logo (512x512 PNG) to unmultiplied RGBA
-/// bytes plus its dimensions.
+/// Decode the bundled JIPipe v3 logo (512x512 PNG, the standard brand logo)
+/// to unmultiplied RGBA bytes plus its dimensions.
 fn decode_logo() -> Result<(Vec<u8>, u32, u32), image::ImageError> {
-    let rgba =
-        image::load_from_memory(include_bytes!("../packaging/appimage/jipipe-launcher.png"))?
-            .to_rgba8();
+    let rgba = image::load_from_memory(include_bytes!("../packaging/logos/jipipe-512-v3.png"))?
+        .to_rgba8();
     let (w, h) = (rgba.width(), rgba.height());
     Ok((rgba.into_raw(), w, h))
 }
+
+/// The Volvox logo variant, bundled ahead of work item #3 (user decision,
+/// work item #6): when #3 switches the product branding, this asset swaps in
+/// via `PRODUCT_VARIANT`/branding code. Kept referenced by a test so the
+/// later swap stays an asset change; `allow(dead_code)` because no
+/// production code reads it until #3.
+#[allow(dead_code)]
+pub const VOLVOX_LOGO_PNG: &[u8] = include_bytes!("../packaging/logos/jipipe-512-v3-volvox.png");
 
 /// The logo as an in-memory image for display inside the app (e.g. the
 /// header above the title).
@@ -374,20 +399,45 @@ mod tests {
     }
 
     #[test]
-    fn icons_load_in_both_tones() {
+    fn icons_load_in_both_tones_and_sizes() {
         let ctx = egui::Context::default();
         let icons = IconTextures::load(&ctx).expect("bundled JIPipe icons must decode");
         use crate::widgets::Icon;
-        // 16x16 textures, distinct per glyph, distinct per tone.
-        assert_eq!(icons.light.get(Icon::Info).size_vec2(), egui::vec2(16.0, 16.0));
+        // Buttons carry 16 px icons, list rows 24 px — drawn 1:1, never scaled.
+        assert_eq!(
+            icons
+                .set(Brightness::Light, IconSize::Button)
+                .get(Icon::Info)
+                .size_vec2(),
+            egui::vec2(16.0, 16.0)
+        );
+        assert_eq!(
+            icons
+                .set(Brightness::Light, IconSize::List)
+                .get(Icon::Info)
+                .size_vec2(),
+            egui::vec2(24.0, 24.0)
+        );
+        // Distinct per glyph, per size and per tone.
         assert_ne!(
-            icons.light.get(Icon::Info).id(),
-            icons.light.get(Icon::Gear).id()
+            icons.set(Brightness::Light, IconSize::Button).get(Icon::Info).id(),
+            icons.set(Brightness::Light, IconSize::Button).get(Icon::Gear).id()
         );
         assert_ne!(
-            icons.light.get(Icon::Info).id(),
-            icons.dark.get(Icon::Info).id(),
-            "light/dark sets must be separate textures"
+            icons.set(Brightness::Light, IconSize::Button).get(Icon::Info).id(),
+            icons.set(Brightness::Dark, IconSize::Button).get(Icon::Info).id()
+        );
+        assert_ne!(
+            icons.set(Brightness::Light, IconSize::Button).get(Icon::Info).id(),
+            icons.set(Brightness::Light, IconSize::List).get(Icon::Info).id()
+        );
+        // Reload exists at button size for the Error screen's Retry button.
+        assert_eq!(
+            icons
+                .set(Brightness::Dark, IconSize::Button)
+                .get(Icon::Reload)
+                .size_vec2(),
+            egui::vec2(16.0, 16.0)
         );
     }
 
@@ -518,6 +568,15 @@ mod tests {
         assert_eq!(logo.width(), 512);
         assert_eq!(logo.height(), 512);
         assert_eq!(logo.pixels.len(), 512 * 512);
+    }
+
+    #[test]
+    fn volvox_logo_is_bundled_for_work_item_3() {
+        // The Volvox rebrand asset ships with the launcher already (user
+        // decision, work item #6); work item #3 flips PRODUCT_VARIANT + this
+        // asset. Decoding must work so the swap is an asset change only.
+        let img = image::load_from_memory(VOLVOX_LOGO_PNG).expect("volvox logo must decode");
+        assert_eq!(img.width(), 512);
     }
 
     #[test]

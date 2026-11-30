@@ -267,16 +267,24 @@ impl LauncherApp {
 
     /// Construct an app without spawning the update-check worker. Used by
     /// tests to render each state in isolation (no network, no side effects).
+    /// The bundled icons are loaded so render tests can assert on the drawn
+    /// icon textures; the logo stays `None` (per-state renders don't need it
+    /// and the header wordmark carries the identity).
     #[cfg(test)]
     fn new_for_testing(state: GuiState) -> Self {
-        Self::new_with_channel_for_testing(state).0
+        let icons = theme::IconTextures::load(&egui::Context::default());
+        Self::new_with_channel_for_testing(state, icons).0
     }
 
-    /// Like [`Self::new_for_testing`], but also returns a live
-    /// [`Sender`] feeding the app's receiver, so tests can drive the state
-    /// machine through [`Self::poll_messages`].
+    /// Like [`Self::new_for_testing`], but also returns a live [`Sender`]
+    /// feeding the app's receiver, so tests can drive the state machine
+    /// through [`Self::poll_messages`]. `icons` is injectable — pass `None`
+    /// for the label-only fallback.
     #[cfg(test)]
-    fn new_with_channel_for_testing(state: GuiState) -> (Self, Sender<ProgressMessage>) {
+    fn new_with_channel_for_testing(
+        state: GuiState,
+        icons: Option<theme::IconTextures>,
+    ) -> (Self, Sender<ProgressMessage>) {
         let (tx, rx) = mpsc::channel();
         let app = Self {
             config: Config::default(),
@@ -286,7 +294,7 @@ impl LauncherApp {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             launch_after: None,
             logo: None,
-            icons: None,
+            icons,
             pending_snapshot: None,
             countdown_deadline: None,
             countdown_armed: true,
@@ -352,33 +360,37 @@ impl LauncherApp {
         intent
     }
 
-    /// Header chrome: 48 px logo + the product wordmark (with an optional
-    /// variant subscript), top-left as in the design mockup.
+    /// Header chrome: the JIPipe v3 logo + the product wordmark (with an
+    /// optional variant subscript), top-left as in the design mockups.
+    /// The logo is drawn at its mockup proportion (~96 px); the wordmark at
+    /// [`theme::FONT_WORDMARK`].
     fn draw_header(&self, ui: &mut egui::Ui, brightness: theme::Brightness) {
         let palette = brightness.palette();
         ui.horizontal(|ui| {
             if let Some(logo) = &self.logo {
                 ui.add_sized(
-                    egui::vec2(48.0, 48.0),
-                    egui::Image::from_texture(logo).max_size(egui::vec2(48.0, 48.0)),
+                    egui::vec2(96.0, 96.0),
+                    egui::Image::from_texture(logo).max_size(egui::vec2(96.0, 96.0)),
                 );
-                ui.add_space(10.0);
+                ui.add_space(14.0);
             }
-            ui.vertical(|ui| {
-                ui.label(
-                    egui::RichText::new(theme::PRODUCT_NAME)
-                        .size(theme::FONT_WORDMARK)
-                        .color(palette.text),
-                );
-                if let Some(variant) = theme::PRODUCT_VARIANT {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        ui.label(
-                            egui::RichText::new(variant)
-                                .size(theme::FONT_SMALL)
-                                .color(palette.muted),
-                        );
-                    });
-                }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(theme::PRODUCT_NAME)
+                            .size(theme::FONT_WORDMARK)
+                            .color(palette.text),
+                    );
+                    if let Some(variant) = theme::PRODUCT_VARIANT {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                            ui.label(
+                                egui::RichText::new(variant)
+                                    .size(theme::FONT_HUGE)
+                                    .color(palette.muted),
+                            );
+                        });
+                    }
+                });
             });
         });
     }
@@ -420,15 +432,12 @@ impl LauncherApp {
                     total,
                     speed_bps,
                 } => {
+                    // Image-3 layout: heading + transfer stats centered, the
+                    // progress bar pinned to the bottom next to Cancel.
                     ui.heading(format!("Downloading JIPipe {}", version));
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                     if *total > 0 {
                         let frac = (*downloaded as f32 / *total as f32).clamp(0.0, 1.0);
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .fill(palette.progress_fill)
-                                .text(format!("{:.1}%", frac * 100.0)),
-                        );
                         ui.label(format!(
                             "{} of {}",
                             format_bytes(*downloaded),
@@ -437,27 +446,20 @@ impl LauncherApp {
                         if *speed_bps >= 1.0 {
                             let remaining = (*total as f64 - *downloaded as f64).max(0.0);
                             let eta_secs = remaining / *speed_bps;
+                            ui.add_space(4.0);
                             ui.label(format!(
                                 "{}  ·  {} remaining",
                                 format_speed(*speed_bps),
                                 format_duration(eta_secs)
                             ));
                         }
+                        self.progress_bar_bottom(ui, brightness, Some(frac), true);
                     } else {
-                        // Unknown total: animate so the bar visibly moves.
-                        ui.add(
-                            egui::ProgressBar::new(0.5)
-                                .animate(true)
-                                .fill(palette.progress_fill)
-                                .text(format_bytes(*downloaded)),
-                        );
                         if *speed_bps >= 1.0 {
                             ui.label(format_speed(*speed_bps));
                         }
-                    }
-                    ui.add_space(10.0);
-                    if ui.button("Cancel").clicked() {
-                        self.cancel_flag.store(true, Ordering::Relaxed);
+                        // Unknown total: animate so the bar visibly moves.
+                        self.progress_bar_bottom(ui, brightness, None, true);
                     }
                     UserIntent::None
                 }
@@ -470,14 +472,9 @@ impl LauncherApp {
                     // Launcher self-update: like Downloading but fully
                     // automatic — no Cancel button (Global Constraint 1).
                     ui.heading(format!("Updating launcher to {}…", version));
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                     if *total > 0 {
                         let frac = (*downloaded as f32 / *total as f32).clamp(0.0, 1.0);
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .fill(palette.progress_fill)
-                                .text(format!("{:.1}%", frac * 100.0)),
-                        );
                         ui.label(format!(
                             "{} of {}",
                             format_bytes(*downloaded),
@@ -486,30 +483,27 @@ impl LauncherApp {
                         if *speed_bps >= 1.0 {
                             let remaining = (*total as f64 - *downloaded as f64).max(0.0);
                             let eta_secs = remaining / *speed_bps;
+                            ui.add_space(4.0);
                             ui.label(format!(
                                 "{}  ·  {} remaining",
                                 format_speed(*speed_bps),
                                 format_duration(eta_secs)
                             ));
                         }
+                        self.progress_bar_bottom(ui, brightness, Some(frac), false);
                     } else {
-                        // Unknown total: animate so the bar visibly moves.
-                        ui.add(
-                            egui::ProgressBar::new(0.5)
-                                .animate(true)
-                                .fill(palette.progress_fill)
-                                .text(format_bytes(*downloaded)),
-                        );
                         if *speed_bps >= 1.0 {
                             ui.label(format_speed(*speed_bps));
                         }
+                        self.progress_bar_bottom(ui, brightness, Some(0.5), true);
                     }
                     UserIntent::None
                 }
                 GuiState::Extracting(version) => {
                     ui.heading(format!("Installing JIPipe {}...", version));
-                    ui.add_space(10.0);
-                    ui.add(egui::ProgressBar::new(0.5).animate(true).fill(palette.progress_fill));
+                    ui.add_space(12.0);
+                    // Indeterminate: the extractor reports no progress.
+                    self.progress_bar_bottom(ui, brightness, Some(0.5), true);
                     UserIntent::None
                 }
                 GuiState::Launching(version) => {
@@ -537,9 +531,32 @@ impl LauncherApp {
                     ui.add_space(10.0);
                     ui.label(msg);
                     ui.add_space(20.0);
-                    if ui.button("Retry").clicked() {
+                    // JIPipe-styled buttons (16 px icons, secondary style).
+                    let icons = self
+                        .icons
+                        .as_ref()
+                        .map(|i| i.set(brightness, theme::IconSize::Button));
+                    let icon_retry = icons.map(|_| widgets::Icon::Reload);
+                    let icon_close = icons.map(|_| widgets::Icon::Close);
+                    let retry = widgets::button(
+                        ui,
+                        icon_retry,
+                        "Retry",
+                        widgets::ButtonStyle::Secondary,
+                        icons,
+                    )
+                    .clicked();
+                    let close = widgets::button(
+                        ui,
+                        icon_close,
+                        "Close",
+                        widgets::ButtonStyle::Secondary,
+                        icons,
+                    )
+                    .clicked();
+                    if retry {
                         UserIntent::Retry
-                    } else if ui.button("Close").clicked() {
+                    } else if close {
                         UserIntent::Close
                     } else {
                         UserIntent::None
@@ -569,6 +586,56 @@ impl LauncherApp {
             }
     }
 
+    /// The progress bar pinned to the bottom of the body band (user feedback,
+    /// work item #6 second round: the bar belongs at the bottom, not the
+    /// center). `frac = None` renders an animated indeterminate bar.
+    /// `cancel = true` adds the Cancel button to the left of the bar
+    /// (downloading the JIPipe snapshot; the launcher self-update and the
+    /// extractor have no cancel).
+    fn progress_bar_bottom(
+        &mut self,
+        ui: &mut egui::Ui,
+        brightness: theme::Brightness,
+        frac: Option<f32>,
+        cancel: bool,
+    ) {
+        let palette = brightness.palette();
+        let icons = self
+            .icons
+            .as_ref()
+            .map(|i| i.set(brightness, theme::IconSize::Button));
+        let icon_close = icons.map(|_| widgets::Icon::Close);
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if cancel
+                    && widgets::button(
+                        ui,
+                        icon_close,
+                        "Cancel",
+                        widgets::ButtonStyle::Secondary,
+                        icons,
+                    )
+                    .clicked()
+                {
+                    self.cancel_flag.store(true, Ordering::Relaxed);
+                }
+                if cancel {
+                    ui.add_space(8.0);
+                }
+                let bar = match frac {
+                    Some(f) => egui::ProgressBar::new(f)
+                        .fill(palette.progress_fill)
+                        .text(format!("{:.1}%", f * 100.0)),
+                    None => egui::ProgressBar::new(0.5)
+                        .animate(true)
+                        .fill(palette.progress_fill),
+                };
+                ui.add_sized([ui.available_width(), 18.0], bar);
+            });
+        });
+    }
+
     /// One icon + text row of the update prompt.
     fn prompt_info_row(
         ui: &mut egui::Ui,
@@ -579,7 +646,7 @@ impl LauncherApp {
         ui.horizontal(|ui| {
             if let Some(icons) = icons {
                 let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                    ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
                 ui.painter().image(
                     icons.get(icon).id(),
                     rect,
@@ -620,7 +687,12 @@ impl LauncherApp {
         let mut intent = UserIntent::None;
 
         // Info rows sit left-aligned in a centered column (mockup layout).
-        let icons = self.icons.as_ref().map(|i| i.set(brightness));
+        // Info rows draw the 24 px icon set; buttons the 16 px set — each
+        // drawn 1:1, never scaled.
+        let row_icons = self
+            .icons
+            .as_ref()
+            .map(|i| i.set(brightness, theme::IconSize::List));
         let avail = ui.available_rect_before_wrap();
         let col_w = 420.0_f32.min(avail.width());
         let col = egui::Rect::from_min_max(
@@ -635,7 +707,7 @@ impl LauncherApp {
                 ui,
                 widgets::Icon::Info,
                 &format!("The current version is {} {}", theme::PRODUCT_NAME, current),
-                icons,
+                row_icons,
             );
             ui.add_space(6.0);
             Self::prompt_info_row(
@@ -645,16 +717,16 @@ impl LauncherApp {
                     "You can update to {} {}",
                     theme::PRODUCT_NAME, snapshot.version
                 ),
-                icons,
+                row_icons,
             );
             ui.add_space(6.0);
             if let Some(url) = &snapshot.changelog_url {
                 // Preparation for work item #3: rendered only once the CMS
                 // ships the URL.
                 ui.horizontal(|ui| {
-                    if let Some(icons) = icons {
+                    if let Some(icons) = row_icons {
                         let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                            ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
                         ui.painter().image(
                             icons.get(widgets::Icon::Search).id(),
                             rect,
@@ -692,7 +764,7 @@ impl LauncherApp {
 
         // Button row pinned to the bottom of the body band (mockup layout):
         // Cancel on the far left, Skip + Update on the right.
-        let icons = self.icons.as_ref().map(|i| i.set(brightness));
+        let icons = self.icons.as_ref().map(|i| i.set(brightness, theme::IconSize::Button));
         // Icons are only drawn when the bundled PNGs loaded; `button` skips
         // the glyph otherwise (label-only buttons).
         let icon_cancel = icons.map(|_| widgets::Icon::Close);
@@ -1556,43 +1628,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn probe_render_texts() {
-        for state in [
-            GuiState::Checking,
-            GuiState::Error("Something went wrong".to_string()),
-        ] {
-            let ctx = egui::Context::default();
-            ctx.set_theme(egui::Theme::Light);
-            let brightness = theme::brightness_of(Some(egui::Theme::Light));
-            theme::apply(&ctx, brightness);
-            let mut app = LauncherApp::new_for_testing(state.clone());
-            let shown = state.clone();
-            let mut input = egui::RawInput::default();
-            input.system_theme = Some(egui::Theme::Light);
-            input.screen_rect = Some(egui::Rect::from_min_size(
-                egui::pos2(0.0, 0.0),
-                egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
-            ));
-            let full = ctx.run(input, |ctx| {
-                let _ = egui::CentralPanel::default().show(ctx, |ui| {
-                    app.draw_body(ui, &shown, brightness);
-                });
-            });
-            eprintln!("=== state {:?}", state);
-            for (i, cs) in full.shapes.iter().enumerate() {
-                if let egui::Shape::Text(t) = &cs.shape {
-                    eprintln!(
-                        "SHAPE{i} TEXT clip={:?} pos={:?} text={:?}",
-                        cs.clip_rect,
-                        t.pos,
-                        t.galley.text()
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn countdown_remaining_counts_down_and_expires() {
         let now = std::time::Instant::now();
         assert_eq!(countdown_remaining(None, now), None);
@@ -1679,6 +1714,7 @@ mod tests {
         // must start the 5 s countdown so the button reads "Update (5s)".
         let (mut app, _tx) = LauncherApp::new_with_channel_for_testing(
             MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+            None,
         );
         assert!(app.countdown_deadline.is_none(), "not armed before render");
         let ctx = egui::Context::default();
@@ -1716,6 +1752,7 @@ mod tests {
     fn prompt_does_not_arm_countdown_when_auto_update_is_disabled() {
         let (mut app, _tx) = LauncherApp::new_with_channel_for_testing(
             MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+            None,
         );
         app.config.auto_update = false;
         let ctx = egui::Context::default();
@@ -1758,7 +1795,7 @@ mod tests {
 
     #[test]
     fn cancelled_download_returns_to_prompt_without_countdown() {
-        let (mut app, tx) = LauncherApp::new_with_channel_for_testing(GuiState::Checking);
+        let (mut app, tx) = LauncherApp::new_with_channel_for_testing(GuiState::Checking, None);
         let ctx = egui::Context::default();
         let snapshot = MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)");
         let GuiState::UpdateAvailable { snapshot, .. } = snapshot else {
@@ -1840,6 +1877,7 @@ mod tests {
         // window instead of instantly auto-starting the skipped update.
         let (mut app, _tx) = LauncherApp::new_with_channel_for_testing(
             MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+            None,
         );
         app.countdown_deadline =
             Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
@@ -1883,6 +1921,7 @@ mod tests {
         // real data dir.)
         let (mut app, _tx) = LauncherApp::new_with_channel_for_testing(
             MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+            None,
         );
         assert!(app.config.installed_version.is_none());
 
@@ -1949,6 +1988,128 @@ mod tests {
             "texts: {:?}",
             all_text(&shapes)
         );
+    }
+
+    #[test]
+    fn probe_render_texts() {
+        let ctx = egui::Context::default();
+        ctx.set_theme(egui::Theme::Light);
+        let brightness = theme::brightness_of(Some(egui::Theme::Light));
+        theme::apply(&ctx, brightness);
+        let mut app = LauncherApp::new_for_testing(GuiState::Downloading {
+            version: "6.0.0-snapshot42".into(),
+            downloaded: 512 * 1024 * 1024,
+            total: 1024 * 1024 * 1024,
+            speed_bps: 15.0 * 1024.0 * 1024.0,
+        });
+        let shown = app.state.clone();
+        let mut input = egui::RawInput::default();
+        input.system_theme = Some(egui::Theme::Light);
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
+        ));
+        let full = ctx.run(input, |ctx| {
+            let _ = egui::CentralPanel::default().show(ctx, |ui| {
+                app.draw_body(ui, &shown, brightness);
+            });
+        });
+        for (i, cs) in full.shapes.iter().enumerate() {
+            match &cs.shape {
+                egui::Shape::Text(t) => eprintln!(
+                    "SHAPE{i} TEXT pos={:?} clip={:?} text={:?}",
+                    t.pos,
+                    cs.clip_rect,
+                    t.galley.text()
+                ),
+                egui::Shape::Rect(r) => {
+                    eprintln!("SHAPE{i} RECT fill={:?} rect={:?}", r.fill, r.rect)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Rect sizes of every drawn icon (a textured mesh quad) — used to
+    /// assert icons are drawn at their native sizes, never scaled.
+    fn image_rect_sizes(shapes: &[egui::epaint::ClippedShape]) -> Vec<(f32, f32)> {
+        shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                // Icons are drawn via `Painter::image` → a textured quad mesh.
+                egui::Shape::Mesh(mesh) if !mesh.vertices.is_empty() => {
+                    let r = mesh.calc_bounds();
+                    Some((r.width(), r.height()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn render_prompt_uses_24px_row_icons_and_16px_button_icons() {
+        let shapes = render_shapes(
+            MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+            egui::Theme::Light,
+        );
+        let sizes = image_rect_sizes(&shapes);
+        // Info rows draw the 24 px set (info, download, search)…
+        let rows = sizes.iter().filter(|s| *s == &(24.0, 24.0)).count();
+        assert!(rows >= 3, "expected >=3 24px row icons, got {sizes:?}");
+        // …and the button row the 16 px set (cancel, skip, update).
+        let buttons = sizes.iter().filter(|s| *s == &(16.0, 16.0)).count();
+        assert!(buttons >= 3, "expected >=3 16px button icons, got {sizes:?}");
+        // Nothing is scaled to an in-between size.
+        assert!(
+            sizes.iter().all(|s| *s == (16.0, 16.0) || *s == (24.0, 24.0)),
+            "icons must be drawn 1:1, got {sizes:?}"
+        );
+    }
+
+    #[test]
+    fn render_error_screen_uses_jipipe_buttons() {
+        let shapes = render_shapes(
+            GuiState::Error("Something went wrong".to_string()),
+            egui::Theme::Light,
+        );
+        // The Retry/Close buttons draw their 16 px icons (reload, close-tab).
+        let sizes = image_rect_sizes(&shapes);
+        assert!(
+            sizes.iter().filter(|s| *s == &(16.0, 16.0)).count() >= 2,
+            "both error buttons must carry unscaled 16px icons, got {sizes:?}"
+        );
+        assert!(all_text(&shapes).iter().any(|t| t == "Retry"));
+        assert!(all_text(&shapes).iter().any(|t| t == "Close"));
+    }
+
+    #[test]
+    fn downloading_progress_bar_pins_to_bottom_with_cancel() {
+        let shapes = render_shapes(
+            GuiState::Downloading {
+                version: "6.0.0-snapshot42".to_string(),
+                downloaded: 512 * 1024 * 1024,
+                total: 1024 * 1024 * 1024,
+                speed_bps: 15.0 * 1024.0 * 1024.0,
+            },
+            egui::Theme::Light,
+        );
+        // The periwinkle bar sits at the bottom of the window (above the
+        // mode footer), not in the centered content block.
+        let bar_bottom = shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r) if r.fill == theme::LIGHT.progress_fill => {
+                    Some(r.rect.max.y)
+                }
+                _ => None,
+            })
+            .fold(0.0_f32, f32::max);
+        assert!(
+            bar_bottom >= WINDOW_SIZE[1] as f32 - 80.0,
+            "the progress bar must be pinned near the window bottom (bar bottom: {bar_bottom})"
+        );
+        assert!(text_section_color(&shapes, "Cancel").is_some());
+        assert!(all_text(&shapes).iter().any(|t| t == "50.0%"));
     }
 
     #[test]
@@ -2466,7 +2627,7 @@ mod tests {
 
     #[test]
     fn update_failed_state_is_replaced_by_jipipe_flow() {
-        let (mut app, tx) = LauncherApp::new_with_channel_for_testing(GuiState::Checking);
+        let (mut app, tx) = LauncherApp::new_with_channel_for_testing(GuiState::Checking, None);
         let ctx = egui::Context::default();
         tx.send(ProgressMessage::UpdateFailed("checksum mismatch".into()))
             .unwrap();
@@ -2494,7 +2655,7 @@ mod tests {
         run_self_update_check_guarded(&tx, &ctx, |_, _| panic!("boom inside self-update"));
 
         // The UI state machine must show the transient internal-error screen.
-        let (mut app, _tx2) = LauncherApp::new_with_channel_for_testing(GuiState::Checking);
+        let (mut app, _tx2) = LauncherApp::new_with_channel_for_testing(GuiState::Checking, None);
         app.rx = rx;
         app.poll_messages(&ctx);
         assert!(
