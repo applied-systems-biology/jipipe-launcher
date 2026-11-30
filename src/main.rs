@@ -12,6 +12,7 @@ mod launcher;
 mod platform;
 mod self_update;
 mod theme;
+mod widgets;
 
 use platform::LaunchMode;
 use std::env;
