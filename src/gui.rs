@@ -6,7 +6,9 @@ use crate::launcher;
 use crate::platform::LaunchMode;
 use crate::self_update;
 use crate::theme;
-use egui::{ColorImage, TextureHandle};
+use crate::widgets;
+use egui::{pos2, Color32, Rect, TextureHandle};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -27,6 +29,13 @@ pub enum ProgressMessage {
     UpdatingLauncher(String),
     /// A launcher self-update failed; the JIPipe flow continues regardless.
     UpdateFailed(String),
+    /// A JIPipe update is available: the worker stopped and waits for the
+    /// user's choice on the update prompt. Carries the fetched snapshot
+    /// (for the download phase) and the currently installed version.
+    UpdateAvailable {
+        snapshot: api::SnapshotInfo,
+        current: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +59,13 @@ enum GuiState {
         speed_bps: f64,
     },
     UpdateFailed(String),
+    /// The update prompt: an update is available and the launcher waits for
+    /// the user's choice (update now / skip / cancel, with the countdown
+    /// running while auto-update is on).
+    UpdateAvailable {
+        snapshot: api::SnapshotInfo,
+        current: String,
+    },
 }
 
 /// Theme selection in mockup mode. `FollowSystem` mirrors what the app does
@@ -73,10 +89,11 @@ enum MockupState {
     Error,
     UpdatingLauncher,
     UpdateFailed,
+    UpdateAvailable,
 }
 
 impl MockupState {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Checking,
         Self::Downloading,
         Self::Extracting,
@@ -86,6 +103,7 @@ impl MockupState {
         Self::Error,
         Self::UpdatingLauncher,
         Self::UpdateFailed,
+        Self::UpdateAvailable,
     ];
 
     fn label(self) -> &'static str {
@@ -99,6 +117,7 @@ impl MockupState {
             Self::Error => "Error",
             Self::UpdatingLauncher => "Updating launcher",
             Self::UpdateFailed => "Update failed",
+            Self::UpdateAvailable => "Update available",
         }
     }
 
@@ -116,6 +135,7 @@ impl MockupState {
             GuiState::UpToDate(_) => Self::UpToDate,
             GuiState::UpdatingLauncher { .. } => Self::UpdatingLauncher,
             GuiState::UpdateFailed(_) => Self::UpdateFailed,
+            GuiState::UpdateAvailable { .. } => Self::UpdateAvailable,
         }
     }
 
@@ -145,6 +165,19 @@ impl MockupState {
                 speed_bps: 15.0 * 1024.0 * 1024.0,
             },
             Self::UpdateFailed => GuiState::UpdateFailed("checksum mismatch".to_string()),
+            Self::UpdateAvailable => {
+                let snapshot = api::SnapshotInfo {
+                    version: version.to_string(),
+                    downloads: Vec::new(),
+                    release_date: None,
+                    launcher_version: None,
+                    changelog_url: Some("https://jipipe.hki-jena.de/changes".to_string()),
+                };
+                GuiState::UpdateAvailable {
+                    snapshot,
+                    current: "6.0.0 (snapshot 41)".to_string(),
+                }
+            }
         }
     }
 }
@@ -158,6 +191,12 @@ enum UserIntent {
     Retry,
     /// "Close" was clicked: close the window.
     Close,
+    /// "Update" was clicked (or the countdown expired): start the update.
+    StartUpdate,
+    /// "Skip" was clicked: launch the installed version without updating.
+    SkipUpdate,
+    /// "Cancel" was clicked on the update prompt: close the launcher.
+    CancelUpdate,
 }
 
 pub struct LauncherApp {
@@ -167,11 +206,27 @@ pub struct LauncherApp {
     rx: Receiver<ProgressMessage>,
     cancel_flag: Arc<AtomicBool>,
     launch_after: Option<std::time::Instant>,
-    logo: Option<TextureHandle>,
+    logo: HeaderLogos,
+    /// Bundled JIPipe icons (light + dark); `None` if the PNGs failed to
+    /// decode (rows/buttons then render without icons).
+    icons: Option<theme::IconTextures>,
+    /// The snapshot awaiting the user's decision on the update prompt (used
+    /// to start the download and to restore the prompt after a cancel).
+    pending_snapshot: Option<api::SnapshotInfo>,
+    /// When the update countdown expires (`None`: not running).
+    countdown_deadline: Option<std::time::Instant>,
+    /// Whether the countdown may still auto-start updates in this session
+    /// (`false` after the user cancelled a download — no cancel loops).
+    countdown_armed: bool,
     /// Preview mode: no update-check worker, plus in-window controls to
     /// switch states, themes and launch mode (for inspecting the UI without
     /// triggering a real download).
     mockup: bool,
+    /// When set, `save_config` writes here instead of the real user settings
+    /// file. Production leaves it `None`; tests set it so state-machine tests
+    /// can exercise the persistence paths without touching the user's
+    /// settings (same pattern as `Config::save_to`).
+    config_path_override: Option<std::path::PathBuf>,
     mockup_theme: MockupTheme,
     mockup_selected: MockupState,
     mockup_version: String,
@@ -182,7 +237,8 @@ impl LauncherApp {
         let (tx, rx) = mpsc::channel();
         let cancel_flag = Arc::new(AtomicBool::new(false));
 
-        let logo = load_logo_texture(&ctx);
+        let logo = HeaderLogos::load(&ctx);
+        let icons = theme::IconTextures::load(&ctx);
 
         // In mockup mode we deliberately do NOT spawn the worker, so no
         // network call happens and the UI stays on a chosen static state.
@@ -198,7 +254,12 @@ impl LauncherApp {
             cancel_flag,
             launch_after: None,
             logo,
+            icons,
+            pending_snapshot: None,
+            countdown_deadline: None,
+            countdown_armed: true,
             mockup,
+            config_path_override: None,
             mockup_theme: MockupTheme::FollowSystem,
             mockup_selected: MockupState::Checking,
             mockup_version: "6.0.0-snapshot42".to_string(),
@@ -207,17 +268,27 @@ impl LauncherApp {
 
     /// Construct an app without spawning the update-check worker. Used by
     /// tests to render each state in isolation (no network, no side effects).
+    /// The bundled icons are loaded so render tests can assert on the drawn
+    /// icon textures; the logo stays `None` (per-state renders don't need it
+    /// and the header wordmark carries the identity).
     #[cfg(test)]
     fn new_for_testing(state: GuiState) -> Self {
-        Self::new_with_channel_for_testing(state).0
+        let icons = theme::IconTextures::load(&egui::Context::default());
+        Self::new_with_channel_for_testing(state, icons).0
     }
 
-    /// Like [`Self::new_for_testing`], but also returns a live
-    /// [`Sender`] feeding the app's receiver, so tests can drive the state
-    /// machine through [`Self::poll_messages`].
+    /// Like [`Self::new_for_testing`], but also returns a live [`Sender`]
+    /// feeding the app's receiver, so tests can drive the state machine
+    /// through [`Self::poll_messages`]. `icons` is injectable — pass `None`
+    /// for the label-only fallback. The logo loads like in production (the
+    /// header lockup renders in every state).
     #[cfg(test)]
-    fn new_with_channel_for_testing(state: GuiState) -> (Self, Sender<ProgressMessage>) {
+    fn new_with_channel_for_testing(
+        state: GuiState,
+        icons: Option<theme::IconTextures>,
+    ) -> (Self, Sender<ProgressMessage>) {
         let (tx, rx) = mpsc::channel();
+        let logo = HeaderLogos::load(&egui::Context::default());
         let app = Self {
             config: Config::default(),
             mode: LaunchMode::Jipipe,
@@ -225,8 +296,13 @@ impl LauncherApp {
             rx,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             launch_after: None,
-            logo: None,
+            logo,
+            icons,
+            pending_snapshot: None,
+            countdown_deadline: None,
+            countdown_armed: true,
             mockup: false,
+            config_path_override: None,
             mockup_theme: MockupTheme::FollowSystem,
             mockup_selected: MockupState::from_state(&state),
             mockup_version: "6.0.0-snapshot42".to_string(),
@@ -247,29 +323,88 @@ impl LauncherApp {
         state: &GuiState,
         brightness: theme::Brightness,
     ) -> UserIntent {
+        let mut intent = UserIntent::None;
+
+        ui.vertical(|ui| {
+            self.draw_header(ui, brightness);
+
+            // The state content occupies the band below the header, down to
+            // the window bottom (bottom-pinned bars/button rows add their
+            // own margin). Note: `Ui::cursor()` is open-ended in vertical
+            // layouts (its max.y is infinite), so the finite remaining rect
+            // must come from `available_rect_before_wrap()`.
+            let avail = ui.available_rect_before_wrap();
+            let band = egui::Rect::from_min_max(avail.min, egui::pos2(avail.max.x, avail.max.y));
+            intent = ui
+                .allocate_new_ui(egui::UiBuilder::new().max_rect(band), |ui| {
+                    // Fixed upper-middle placement (mockup proportions): the
+                    // content flows below the header, horizontally centered.
+                    // (`centered_and_justified` cannot be used here: it
+                    // main-justifies every widget and only allows one.)
+                    ui.add_space(64.0);
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                        self.draw_content(ui, state, brightness)
+                    })
+                    .inner
+                })
+                .inner;
+        });
+
+        intent
+    }
+
+    /// Header chrome: the bundled JIPipe lockup (the wordmark is baked into
+    /// the PNG), tone-matched to the theme. Centered horizontally with a top
+    /// padding (user feedback). The wordmark is never retyped as UI text —
+    /// the asset is the only source of the lockup.
+    fn draw_header(&self, ui: &mut egui::Ui, brightness: theme::Brightness) {
+        if let Some(logo) = self.logo.get(brightness) {
+            ui.add_space(HEADER_TOP_PADDING);
+            // Native aspect at a fixed 100 px height (the light and dark
+            // renditions differ slightly in proportions). Centered on the
+            // main axis by computed offset (`horizontal_centered` only
+            // centers the cross axis in a row, so it cannot be used).
+            let native = logo.size_vec2();
+            let h = 100.0;
+            // Integer width so the centered rect can sit on the pixel grid.
+            let w = (h * native.x / native.y).round();
+            let avail = ui.available_width();
+            let x_off = ((avail - w) / 2.0).max(0.0);
+            let cursor = ui.cursor().min;
+            let rect = widgets::pixel_snapped(Rect::from_min_size(
+                pos2(cursor.x + x_off, cursor.y),
+                egui::vec2(w, h),
+            ));
+            // Painted via `painter.image` (like the icons) rather than the
+            // Image widget: the handle is already decoded in memory, and the
+            // widget's texture-loader path would defer/pend the first draw.
+            ui.allocate_rect(rect, egui::Sense::hover());
+            ui.painter().image(
+                logo.id(),
+                rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+    }
+
+    /// The per-state content, centered within the body band.
+    ///
+    /// Pure-ish: it only mutates `self` via the cancel flag (a lightweight
+    /// atomic) and returns the user intent for the caller to act on. Keeping
+    /// the retry/close side effects out of here lets tests (and mockup mode)
+    /// render any state headlessly.
+    fn draw_content(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &GuiState,
+        brightness: theme::Brightness,
+    ) -> UserIntent {
         let palette = brightness.palette();
 
-        ui.vertical_centered(|ui| {
-            // Vertical budget is tight: the window is a fixed 480x320 and the
-            // Error state stacks a wrapping message plus two buttons. Spacing
-            // and the logo are kept compact so every state fits without
-            // clipping the footer.
-            ui.add_space(8.0);
-
-            if let Some(logo) = &self.logo {
-                ui.add_sized(
-                    egui::vec2(48.0, 48.0),
-                    egui::Image::from_texture(logo).max_size(egui::vec2(48.0, 48.0)),
-                );
-                ui.add_space(8.0);
-            }
-
-            ui.heading("JIPipe Launcher");
-            ui.add_space(14.0);
-
-            let intent = match state {
+        match state {
                 GuiState::Checking => {
-                    ui.label("Checking for latest snapshot...");
+                    ui.heading("Checking for latest snapshot...");
                     ui.add_space(10.0);
                     ui.spinner();
                     UserIntent::None
@@ -280,15 +415,12 @@ impl LauncherApp {
                     total,
                     speed_bps,
                 } => {
-                    ui.label(format!("Downloading JIPipe {}", version));
-                    ui.add_space(10.0);
+                    // Image-3 layout: heading + transfer stats centered, the
+                    // progress bar pinned to the bottom next to Cancel.
+                    ui.heading(format!("Downloading JIPipe {}", version));
+                    ui.add_space(12.0);
                     if *total > 0 {
                         let frac = (*downloaded as f32 / *total as f32).clamp(0.0, 1.0);
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .fill(palette.progress_fill)
-                                .text(format!("{:.1}%", frac * 100.0)),
-                        );
                         ui.label(format!(
                             "{} of {}",
                             format_bytes(*downloaded),
@@ -297,27 +429,20 @@ impl LauncherApp {
                         if *speed_bps >= 1.0 {
                             let remaining = (*total as f64 - *downloaded as f64).max(0.0);
                             let eta_secs = remaining / *speed_bps;
+                            ui.add_space(4.0);
                             ui.label(format!(
                                 "{}  ·  {} remaining",
                                 format_speed(*speed_bps),
                                 format_duration(eta_secs)
                             ));
                         }
+                        self.progress_bar_bottom(ui, brightness, Some(frac), true);
                     } else {
-                        // Unknown total: animate so the bar visibly moves.
-                        ui.add(
-                            egui::ProgressBar::new(0.5)
-                                .animate(true)
-                                .fill(palette.progress_fill)
-                                .text(format_bytes(*downloaded)),
-                        );
                         if *speed_bps >= 1.0 {
                             ui.label(format_speed(*speed_bps));
                         }
-                    }
-                    ui.add_space(10.0);
-                    if ui.button("Cancel").clicked() {
-                        self.cancel_flag.store(true, Ordering::Relaxed);
+                        // Unknown total: animate so the bar visibly moves.
+                        self.progress_bar_bottom(ui, brightness, None, true);
                     }
                     UserIntent::None
                 }
@@ -329,15 +454,10 @@ impl LauncherApp {
                 } => {
                     // Launcher self-update: like Downloading but fully
                     // automatic — no Cancel button (Global Constraint 1).
-                    ui.label(format!("Updating launcher to {}…", version));
-                    ui.add_space(10.0);
+                    ui.heading(format!("Updating launcher to {}…", version));
+                    ui.add_space(12.0);
                     if *total > 0 {
                         let frac = (*downloaded as f32 / *total as f32).clamp(0.0, 1.0);
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .fill(palette.progress_fill)
-                                .text(format!("{:.1}%", frac * 100.0)),
-                        );
                         ui.label(format!(
                             "{} of {}",
                             format_bytes(*downloaded),
@@ -346,44 +466,41 @@ impl LauncherApp {
                         if *speed_bps >= 1.0 {
                             let remaining = (*total as f64 - *downloaded as f64).max(0.0);
                             let eta_secs = remaining / *speed_bps;
+                            ui.add_space(4.0);
                             ui.label(format!(
                                 "{}  ·  {} remaining",
                                 format_speed(*speed_bps),
                                 format_duration(eta_secs)
                             ));
                         }
+                        self.progress_bar_bottom(ui, brightness, Some(frac), false);
                     } else {
-                        // Unknown total: animate so the bar visibly moves.
-                        ui.add(
-                            egui::ProgressBar::new(0.5)
-                                .animate(true)
-                                .fill(palette.progress_fill)
-                                .text(format_bytes(*downloaded)),
-                        );
                         if *speed_bps >= 1.0 {
                             ui.label(format_speed(*speed_bps));
                         }
+                        self.progress_bar_bottom(ui, brightness, Some(0.5), true);
                     }
                     UserIntent::None
                 }
                 GuiState::Extracting(version) => {
-                    ui.label(format!("Installing JIPipe {}...", version));
-                    ui.add_space(10.0);
-                    ui.add(egui::ProgressBar::new(0.5).animate(true).fill(palette.progress_fill));
+                    ui.heading(format!("Installing JIPipe {}...", version));
+                    ui.add_space(12.0);
+                    // Indeterminate: the extractor reports no progress.
+                    self.progress_bar_bottom(ui, brightness, Some(0.5), true);
                     UserIntent::None
                 }
                 GuiState::Launching(version) => {
-                    ui.label(format!("Launching JIPipe {}...", version));
+                    ui.heading(format!("Launching JIPipe {}...", version));
                     UserIntent::None
                 }
                 GuiState::OfflineMode(version) => {
-                    ui.label("Offline mode");
+                    ui.heading("Offline mode");
                     ui.add_space(10.0);
                     ui.label(format!("Launching installed version {}", version));
                     UserIntent::None
                 }
                 GuiState::UpToDate(version) => {
-                    ui.label(format!("JIPipe {} is up to date.", version));
+                    ui.heading(format!("JIPipe {} is up to date.", version));
                     ui.add_space(10.0);
                     ui.label("Launching...");
                     UserIntent::None
@@ -397,9 +514,32 @@ impl LauncherApp {
                     ui.add_space(10.0);
                     ui.label(msg);
                     ui.add_space(20.0);
-                    if ui.button("Retry").clicked() {
+                    // JIPipe-styled buttons (16 px icons, secondary style).
+                    let icons = self
+                        .icons
+                        .as_ref()
+                        .map(|i| i.set(brightness, theme::IconSize::Button));
+                    let icon_retry = icons.map(|_| widgets::Icon::Reload);
+                    let icon_close = icons.map(|_| widgets::Icon::Close);
+                    let retry = widgets::button(
+                        ui,
+                        icon_retry,
+                        "Retry",
+                        widgets::ButtonStyle::Secondary,
+                        icons,
+                    )
+                    .clicked();
+                    let close = widgets::button(
+                        ui,
+                        icon_close,
+                        "Close",
+                        widgets::ButtonStyle::Secondary,
+                        icons,
+                    )
+                    .clicked();
+                    if retry {
                         UserIntent::Retry
-                    } else if ui.button("Close").clicked() {
+                    } else if close {
                         UserIntent::Close
                     } else {
                         UserIntent::None
@@ -423,27 +563,303 @@ impl LauncherApp {
                     );
                     UserIntent::None
                 }
-            };
+                GuiState::UpdateAvailable { snapshot, current } => {
+                    self.draw_update_prompt(ui, snapshot, current, brightness)
+                }
+            }
+    }
 
-            ui.add_space(20.0);
+    /// The progress bar pinned to the bottom of the body band (user feedback,
+    /// work item #6 second round: the bar belongs at the bottom, not the
+    /// center). `frac = None` renders an animated indeterminate bar.
+    /// `cancel = true` adds the Cancel button to the left of the bar
+    /// (downloading the JIPipe snapshot; the launcher self-update and the
+    /// extractor have no cancel).
+    fn progress_bar_bottom(
+        &mut self,
+        ui: &mut egui::Ui,
+        brightness: theme::Brightness,
+        frac: Option<f32>,
+        cancel: bool,
+    ) {
+        let palette = brightness.palette();
+        let icons = self
+            .icons
+            .as_ref()
+            .map(|i| i.set(brightness, theme::IconSize::Button));
+        let icon_close = icons.map(|_| widgets::Icon::Close);
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if cancel
+                    && widgets::button(
+                        ui,
+                        icon_close,
+                        "Cancel",
+                        widgets::ButtonStyle::Secondary,
+                        icons,
+                    )
+                    .clicked()
+                {
+                    self.cancel_flag.store(true, Ordering::Relaxed);
+                }
+                if cancel {
+                    ui.add_space(8.0);
+                }
+                let bar = match frac {
+                    Some(f) => egui::ProgressBar::new(f)
+                        .fill(palette.progress_fill)
+                        .text(format!("{:.1}%", f * 100.0)),
+                    None => egui::ProgressBar::new(0.5)
+                        .animate(true)
+                        .fill(palette.progress_fill),
+                };
+                ui.add_sized([ui.available_width(), 18.0], bar);
+            });
+        });
+    }
 
-            let mode_text = match self.mode {
-                LaunchMode::Jipipe => "Mode: JIPipe",
-                LaunchMode::Imagej => "Mode: ImageJ/Fiji",
-            };
-            ui.label(
-                egui::RichText::new(mode_text)
-                    .color(palette.muted)
-                    .small(),
+    /// One icon + text row of the update prompt.
+    fn prompt_info_row(
+        ui: &mut egui::Ui,
+        icon: widgets::Icon,
+        text: &str,
+        icons: Option<&theme::IconSet>,
+    ) {
+        ui.horizontal(|ui| {
+            if let Some(icons) = icons {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                // Pixel-grid: fractional row stacking would smear the icon.
+                let rect = widgets::pixel_snapped(rect);
+                ui.painter().image(
+                    icons.get(icon).id(),
+                    rect,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                ui.add_space(2.0);
+            }
+            ui.label(text);
+        });
+    }
+
+    /// The "A new update is available" prompt: version info rows, an
+    /// auto-update checkbox and the Cancel / Skip / Update button row.
+    ///
+    /// Arming: the countdown starts on the first render of the prompt (while
+    /// auto-update is on and not session-disarmed) — this covers both the
+    /// real flow and mockup mode uniformly.
+    fn draw_update_prompt(
+        &mut self,
+        ui: &mut egui::Ui,
+        snapshot: &api::SnapshotInfo,
+        current: &str,
+        brightness: theme::Brightness,
+    ) -> UserIntent {
+        // A lost settings.json can leave the current version blank while the
+        // instance dir still exists — never render a trailing blank.
+        let current = if current.is_empty() { "unknown" } else { current };
+
+        if self.countdown_deadline.is_none()
+            && self.config.auto_update
+            && self.countdown_armed
+        {
+            self.countdown_deadline =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(COUNTDOWN_SECS));
+        }
+
+        let mut intent = UserIntent::None;
+
+        // Info rows sit left-aligned in a centered column (mockup layout).
+        // Info rows draw the 24 px icon set; buttons the 16 px set — each
+        // drawn 1:1, never scaled.
+        let row_icons = self
+            .icons
+            .as_ref()
+            .map(|i| i.set(brightness, theme::IconSize::List));
+        let avail = ui.available_rect_before_wrap();
+        let col_w = 420.0_f32.min(avail.width());
+        let col = egui::Rect::from_min_max(
+            egui::pos2(avail.center().x - col_w / 2.0, avail.min.y),
+            egui::pos2(avail.center().x + col_w / 2.0, avail.max.y),
+        );
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(col), |ui| {
+            ui.heading("A new update is available");
+            ui.add_space(18.0);
+
+            Self::prompt_info_row(
+                ui,
+                widgets::Icon::Info,
+                &format!("The current version is {} {}", theme::PRODUCT_NAME, current),
+                row_icons,
             );
+            ui.add_space(6.0);
+            Self::prompt_info_row(
+                ui,
+                widgets::Icon::DownloadCircle,
+                &format!(
+                    "You can update to {} {}",
+                    theme::PRODUCT_NAME, snapshot.version
+                ),
+                row_icons,
+            );
+            ui.add_space(6.0);
+            if let Some(url) = &snapshot.changelog_url {
+                // Preparation for work item #3: rendered only once the CMS
+                // ships the URL. Tight word spacing between the label and
+                // the link (a trailing label space would stack with the
+                // widget spacing into a visible padding gap).
+                ui.horizontal(|ui| {
+                    if let Some(icons) = row_icons {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                        let rect = widgets::pixel_snapped(rect);
+                        ui.painter().image(
+                            icons.get(widgets::Icon::Search).id(),
+                            rect,
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label("Read more about the update");
+                    ui.hyperlink_to("here", url);
+                });
+            }
+            ui.add_space(10.0);
 
-            intent
-        }).inner
+            let mut checked = self.config.auto_update;
+            let checkbox_label = format!("Automatically update {}", theme::PRODUCT_NAME);
+            let response = widgets::checkbox(ui, &mut checked, &checkbox_label);
+            if response.changed() {
+                self.config.auto_update = checked;
+                if !self.mockup {
+                    let _ = self.config.save();
+                }
+                if checked {
+                    if self.countdown_armed {
+                        self.countdown_deadline = Some(
+                            std::time::Instant::now()
+                                + std::time::Duration::from_secs(COUNTDOWN_SECS),
+                        );
+                    }
+                } else {
+                    self.countdown_deadline = None;
+                }
+            }
+        });
+
+        // Button row pinned to the bottom of the body band (mockup layout):
+        // Cancel on the far left, Skip + Update on the right.
+        let icons = self.icons.as_ref().map(|i| i.set(brightness, theme::IconSize::Button));
+        // Icons are only drawn when the bundled PNGs loaded; `button` skips
+        // the glyph otherwise (label-only buttons).
+        let icon_cancel = icons.map(|_| widgets::Icon::Close);
+        let icon_update = icons.map(|_| widgets::Icon::DownloadCircle);
+        let icon_skip = icons.map(|_| widgets::Icon::Gear);
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.add_space(12.0);
+            let update_label = match countdown_remaining(
+                self.countdown_deadline,
+                std::time::Instant::now(),
+            ) {
+                Some(n) => format!("Update ({n}s)"),
+                None => "Update".to_string(),
+            };
+            ui.horizontal(|ui| {
+                if widgets::button(
+                    ui,
+                    icon_cancel,
+                    "Cancel",
+                    widgets::ButtonStyle::Secondary,
+                    icons,
+                )
+                .clicked()
+                {
+                    intent = UserIntent::CancelUpdate;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::button(
+                        ui,
+                        icon_update,
+                        &update_label,
+                        widgets::ButtonStyle::Primary,
+                        icons,
+                    )
+                    .clicked()
+                    {
+                        intent = UserIntent::StartUpdate;
+                    }
+                    if widgets::button(
+                        ui,
+                        icon_skip,
+                        "Skip",
+                        widgets::ButtonStyle::Secondary,
+                        icons,
+                    )
+                    .clicked()
+                    {
+                        intent = UserIntent::SkipUpdate;
+                    }
+                });
+            });
+        });
+
+        intent
+    }
+
+    /// Persist the config, honoring the test-only path override (never
+    /// touches the real user settings from a test).
+    fn save_config(&self) {
+        match &self.config_path_override {
+            Some(path) => {
+                let _ = self.config.save_to(path);
+            }
+            None => {
+                let _ = self.config.save();
+            }
+        }
+    }
+
+    /// Leave the update prompt by launching the installed version (Skip).
+    ///
+    /// Takes an explicit instance directory so tests can exercise the real
+    /// code paths against an empty dir (no real JIPipe is ever spawned — the
+    /// launch fails with "Executable not found").
+    ///
+    /// Returns `true` when the launch succeeded (the caller closes the
+    /// window). Always clears the countdown: a Retry after a failed launch
+    /// must re-arm a fresh 5 s window, never auto-start the update the user
+    /// just skipped.
+    fn skip_update_in(&mut self, instance_dir: &Path) -> bool {
+        let version = self
+            .config
+            .installed_version
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string());
+        self.state = GuiState::Launching(version.clone());
+        self.countdown_deadline = None;
+        match launcher::launch_in(instance_dir, self.mode) {
+            Err(e) => {
+                self.state = GuiState::Error(format!("Failed to launch: {}", e));
+                false
+            }
+            Ok(()) => {
+                // installed_version is unchanged by a skip — never write a
+                // made-up version (e.g. "unknown") into the config.
+                self.config.installed_path = Some(instance::get_instance_dir());
+                self.config.last_checked = Some(now_iso8601());
+                self.save_config();
+                true
+            }
+        }
     }
 
     /// Restart the update-check worker after a failed run.
     fn retry(&mut self, ctx: &egui::Context) {
         self.cancel_flag.store(true, Ordering::Relaxed);
+        self.countdown_deadline = None;
         let (tx, rx) = mpsc::channel();
         self.rx = rx;
         self.cancel_flag = Arc::new(AtomicBool::new(false));
@@ -638,7 +1054,22 @@ impl LauncherApp {
                     self.state = GuiState::Error(e.clone());
                 }
                 ProgressMessage::Cancelled => {
-                    self.state = GuiState::Error("Download cancelled".to_string());
+                    // A cancelled download returns to the prompt (if the
+                    // update is still pending) with the countdown disarmed
+                    // for this session — cancelling must not auto-restart
+                    // the same download.
+                    if let Some(snapshot) = self.pending_snapshot.clone() {
+                        let current = self
+                            .config
+                            .installed_version
+                            .clone()
+                            .unwrap_or_default();
+                        self.countdown_armed = false;
+                        self.countdown_deadline = None;
+                        self.state = GuiState::UpdateAvailable { snapshot, current };
+                    } else {
+                        self.state = GuiState::Error("Download cancelled".to_string());
+                    }
                 }
                 ProgressMessage::UpdatingLauncher(version) => {
                     self.state = GuiState::UpdatingLauncher {
@@ -650,6 +1081,13 @@ impl LauncherApp {
                 }
                 ProgressMessage::UpdateFailed(msg) => {
                     self.state = GuiState::UpdateFailed(msg.clone());
+                }
+                ProgressMessage::UpdateAvailable { snapshot, current } => {
+                    self.pending_snapshot = Some(snapshot.clone());
+                    self.state = GuiState::UpdateAvailable {
+                        snapshot: snapshot.clone(),
+                        current: current.clone(),
+                    };
                 }
             }
             ctx.request_repaint();
@@ -667,6 +1105,11 @@ impl eframe::App for LauncherApp {
         }
 
         self.poll_messages(ctx);
+
+        // Countdown expiry: when the prompt is up and the deadline passed,
+        // start the update as if the user had clicked Update.
+        let countdown_fired = matches!(self.state, GuiState::UpdateAvailable { .. })
+            && countdown_remaining(self.countdown_deadline, std::time::Instant::now()) == Some(0);
 
         if let Some(deadline) = self.launch_after {
             if std::time::Instant::now() >= deadline {
@@ -697,30 +1140,99 @@ impl eframe::App for LauncherApp {
             .show(ctx, |ui| self.draw_body(ui, &state, brightness))
             .inner;
 
+        let intent = resolve_intent(intent, countdown_fired);
+
+        // Keep the countdown ticking: wake the loop at the next second
+        // boundary so the label counts down without user input.
+        if let Some(deadline) = self.countdown_deadline {
+            let frac = deadline.saturating_duration_since(std::time::Instant::now());
+            ctx.request_repaint_after(
+                std::time::Duration::from_nanos(frac.subsec_nanos() as u64)
+                    .max(std::time::Duration::from_millis(1)),
+            );
+        }
+
         match intent {
             UserIntent::Retry => self.retry(ctx),
             UserIntent::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            UserIntent::StartUpdate => {
+                self.countdown_deadline = None;
+                if let Some(snapshot) = self.pending_snapshot.clone() {
+                    // Fresh channel + cancel flag: the old worker (check
+                    // phase) is done; the old flag may still be set from a
+                    // cancelled run.
+                    let (tx, rx) = mpsc::channel();
+                    self.rx = rx;
+                    self.cancel_flag = Arc::new(AtomicBool::new(false));
+                    let version = snapshot.version.clone();
+                    self.state = GuiState::Downloading {
+                        version,
+                        downloaded: 0,
+                        total: 0,
+                        speed_bps: 0.0,
+                    };
+                    spawn_download_worker(tx, ctx.clone(), snapshot, self.cancel_flag.clone());
+                }
+            }
+            UserIntent::SkipUpdate => {
+                // Launch the installed version without updating.
+                if self.skip_update_in(&instance::get_instance_dir()) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            UserIntent::CancelUpdate => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             UserIntent::None => {}
         }
     }
 }
 
-/// Window size used in mockup mode (taller than the normal 480x320 so the
-/// control strip fits).
-pub const MOCKUP_WINDOW_SIZE: [f32; 2] = [480.0, 380.0];
+/// Window size used in normal mode (taller than the old 480x320 so the
+/// update prompt fits: header, info rows, checkbox and button row).
+pub const WINDOW_SIZE: [f32; 2] = [520.0, 420.0];
+/// Window size used in mockup mode (the normal window plus the height of
+/// the control strip).
+pub const MOCKUP_WINDOW_SIZE: [f32; 2] = [WINDOW_SIZE[0], WINDOW_SIZE[1] + MOCKUP_STRIP_HEIGHT];
 /// Height of the mockup control strip.
 pub const MOCKUP_STRIP_HEIGHT: f32 = 44.0;
+/// Top padding above the header lockup (user feedback: the header needs
+/// breathing room below the window top).
+pub const HEADER_TOP_PADDING: f32 = 24.0;
 
-/// Upload the JIPipe brand logo as a GPU texture for display in the header.
-/// Returns `None` if the bundled PNG cannot be decoded (the UI then simply
-/// omits the logo).
-fn load_logo_texture(ctx: &egui::Context) -> Option<TextureHandle> {
-    let logo: ColorImage = theme::load_logo().ok()?;
-    Some(ctx.load_texture(
-        "jipipe-logo",
-        logo,
-        egui::TextureOptions::LINEAR,
-    ))
+/// The bundled header lockups (the wordmark is baked into the PNGs), one
+/// texture per theme tone — the light and dark renditions differ slightly
+/// in proportions, so each is drawn at its own native aspect.
+struct HeaderLogos {
+    light: Option<TextureHandle>,
+    dark: Option<TextureHandle>,
+}
+
+impl HeaderLogos {
+    /// Decode and upload both tone renditions. A tone that fails to decode
+    /// stays `None` (the header then omits the lockup).
+    fn load(ctx: &egui::Context) -> Self {
+        let upload = |name: &str, result| match result {
+            Ok(img) => Some(ctx.load_texture(name, img, egui::TextureOptions::LINEAR)),
+            Err(_) => None,
+        };
+        Self {
+            light: upload(
+                "jipipe-logo-light",
+                theme::load_header_logo(theme::Brightness::Light),
+            ),
+            dark: upload(
+                "jipipe-logo-dark",
+                theme::load_header_logo(theme::Brightness::Dark),
+            ),
+        }
+    }
+
+    /// The lockup matching the theme tone.
+    fn get(&self, brightness: theme::Brightness) -> Option<&TextureHandle> {
+        match brightness {
+            theme::Brightness::Light => self.light.as_ref(),
+            theme::Brightness::Dark => self.dark.as_ref(),
+        }
+    }
 }
 
 /// Send a progress message to the UI thread and wake it up.
@@ -887,95 +1399,38 @@ fn spawn_worker(
                     }
                 });
 
-                let needs_update = config
-                    .installed_version
-                    .as_ref()
-                    .map(|v| v != &snapshot.version)
-                    .unwrap_or(true);
+                let instance_installed = instance::is_instance_installed();
+                let needs_update = version_differs(
+                    config.installed_version.as_deref(),
+                    &snapshot.version,
+                );
 
-                if !needs_update && instance::is_instance_installed() {
+                if should_prompt_update(
+                    config.installed_version.as_deref(),
+                    &snapshot.version,
+                    instance_installed,
+                ) {
+                    // Update available and an instance exists: hand the
+                    // decision to the update prompt and stop. The GUI starts
+                    // the download phase (spawn_download_worker) on demand.
+                    send_progress(
+                        &tx,
+                        &ctx,
+                        ProgressMessage::UpdateAvailable {
+                            snapshot,
+                            current: config.installed_version.clone().unwrap_or_default(),
+                        },
+                    );
+                    return;
+                }
+
+                if !needs_update && instance_installed {
                     send_progress(&tx, &ctx, ProgressMessage::UpToDate(snapshot.version));
                     return;
                 }
 
-                let download_info = match api::select_platform_download(&snapshot.downloads) {
-                    Some(d) => d.clone(),
-                    None => {
-                        send_progress(
-                            &tx,
-                            &ctx,
-                            ProgressMessage::Error(
-                                "No compatible download found for your platform".to_string(),
-                            ),
-                        );
-                        return;
-                    }
-                };
-
-                send_progress(
-                    &tx,
-                    &ctx,
-                    ProgressMessage::Downloading(snapshot.version.clone()),
-                );
-                let archive_path = std::env::temp_dir().join(format!(
-                    "jipipe-snapshot-{}.{}",
-                    snapshot.version.replace(' ', "-"),
-                    if cfg!(target_os = "linux") {
-                        "tar.gz"
-                    } else {
-                        "zip"
-                    }
-                ));
-
-                match download::download_with_mirror(
-                    &download_info,
-                    &archive_path,
-                    |downloaded, total, speed_bps| {
-                        send_progress(
-                            &tx,
-                            &ctx,
-                            ProgressMessage::DownloadProgress(DownloadProgress {
-                                downloaded,
-                                total,
-                                speed_bps,
-                            }),
-                        );
-                    },
-                    &cancel_flag,
-                ) {
-                    Ok(_result) => {
-                        send_progress(
-                            &tx,
-                            &ctx,
-                            ProgressMessage::Extracting(snapshot.version.clone()),
-                        );
-                        match instance::install_instance(&archive_path) {
-                            Ok(_path) => {
-                                let _ = std::fs::remove_file(&archive_path);
-                                send_progress(&tx, &ctx, ProgressMessage::Done(snapshot.version));
-                            }
-                            Err(e) => {
-                                let _ = std::fs::remove_file(&archive_path);
-                                send_progress(
-                                    &tx,
-                                    &ctx,
-                                    ProgressMessage::Error(format!("Installation failed: {}", e)),
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        if cancel_flag.load(Ordering::Relaxed) {
-                            send_progress(&tx, &ctx, ProgressMessage::Cancelled);
-                        } else {
-                            send_progress(
-                                &tx,
-                                &ctx,
-                                ProgressMessage::Error(format!("Download failed: {}", e)),
-                            );
-                        }
-                    }
-                }
+                // First run (nothing installed yet): install without asking.
+                download_worker_body(&tx, &ctx, &snapshot, &cancel_flag);
             }
             Err(api_err) => {
                 if instance::is_instance_installed() {
@@ -996,6 +1451,139 @@ fn spawn_worker(
             }
         }
     });
+}
+
+/// True when the fetched version differs from the installed one (a missing
+/// installed version counts as different). The single version-compare rule
+/// for the JIPipe update flow; `should_prompt_update` builds on it.
+fn version_differs(installed: Option<&str>, latest: &str) -> bool {
+    installed.map(|v| v != latest).unwrap_or(true)
+}
+
+/// True when the launcher must ask the user before updating: the fetched
+/// version differs from the installed one **and** an instance is actually
+/// installed (a first run auto-installs without a prompt).
+fn should_prompt_update(installed: Option<&str>, latest: &str, instance_installed: bool) -> bool {
+    version_differs(installed, latest) && instance_installed
+}
+
+/// The JIPipe download → extract → install phase, as a worker-thread body.
+///
+/// Runs inline (first run, from the check worker) or on its own thread
+/// ([`spawn_download_worker`], started by the update prompt).
+fn download_worker_body(
+    tx: &Sender<ProgressMessage>,
+    ctx: &egui::Context,
+    snapshot: &api::SnapshotInfo,
+    cancel_flag: &Arc<AtomicBool>,
+) {
+    let download_info = match api::select_platform_download(&snapshot.downloads) {
+        Some(d) => d.clone(),
+        None => {
+            send_progress(
+                tx,
+                ctx,
+                ProgressMessage::Error(
+                    "No compatible download found for your platform".to_string(),
+                ),
+            );
+            return;
+        }
+    };
+
+    send_progress(tx, ctx, ProgressMessage::Downloading(snapshot.version.clone()));
+    let archive_path = std::env::temp_dir().join(format!(
+        "jipipe-snapshot-{}.{}",
+        snapshot.version.replace(' ', "-"),
+        if cfg!(target_os = "linux") {
+            "tar.gz"
+        } else {
+            "zip"
+        }
+    ));
+
+    match download::download_with_mirror(
+        &download_info,
+        &archive_path,
+        |downloaded, total, speed_bps| {
+            send_progress(
+                tx,
+                ctx,
+                ProgressMessage::DownloadProgress(DownloadProgress {
+                    downloaded,
+                    total,
+                    speed_bps,
+                }),
+            );
+        },
+        cancel_flag,
+    ) {
+        Ok(_result) => {
+            send_progress(tx, ctx, ProgressMessage::Extracting(snapshot.version.clone()));
+            match instance::install_instance(&archive_path) {
+                Ok(_path) => {
+                    let _ = std::fs::remove_file(&archive_path);
+                    send_progress(tx, ctx, ProgressMessage::Done(snapshot.version.clone()));
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&archive_path);
+                    send_progress(
+                        tx,
+                        ctx,
+                        ProgressMessage::Error(format!("Installation failed: {}", e)),
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            if cancel_flag.load(Ordering::Relaxed) {
+                send_progress(tx, ctx, ProgressMessage::Cancelled);
+            } else {
+                send_progress(
+                    tx,
+                    ctx,
+                    ProgressMessage::Error(format!("Download failed: {}", e)),
+                );
+            }
+        }
+    }
+}
+
+/// Start the JIPipe download phase on its own worker thread (update prompt).
+fn spawn_download_worker(
+    tx: Sender<ProgressMessage>,
+    ctx: egui::Context,
+    snapshot: api::SnapshotInfo,
+    cancel_flag: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || download_worker_body(&tx, &ctx, &snapshot, &cancel_flag));
+}
+
+/// Length of the update countdown in seconds (the "Update (Ns)" window).
+pub const COUNTDOWN_SECS: u64 = 5;
+
+/// Merge the frame's drawn intent with the countdown expiry: the auto-fire
+/// only applies when the user clicked nothing this frame — an explicit
+/// Cancel/Skip click in the expiry frame must win.
+fn resolve_intent(drawn: UserIntent, countdown_fired: bool) -> UserIntent {
+    if countdown_fired && drawn == UserIntent::None {
+        UserIntent::StartUpdate
+    } else {
+        drawn
+    }
+}
+
+/// Seconds until the update countdown expires (`None`: not running).
+/// Rounds up (1.5 s left → 2), so the button never shows a stale "0s" while
+/// time remains.
+fn countdown_remaining(
+    deadline: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<u64> {
+    deadline.map(|d| {
+        let remaining = d.saturating_duration_since(now);
+        remaining.as_secs_f64().ceil() as u64
+    })
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -1054,6 +1642,638 @@ fn now_iso8601() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn countdown_remaining_counts_down_and_expires() {
+        let now = std::time::Instant::now();
+        assert_eq!(countdown_remaining(None, now), None);
+        assert_eq!(
+            countdown_remaining(Some(now + std::time::Duration::from_millis(1500)), now),
+            Some(2)
+        );
+        assert_eq!(countdown_remaining(Some(now), now), Some(0));
+        assert_eq!(
+            countdown_remaining(Some(now - std::time::Duration::from_secs(3)), now),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn render_prompt_shows_heading_versions_and_controls() {
+        let shapes = render_shapes(
+            MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+            egui::Theme::Light,
+        );
+        for needle in [
+            "A new update is available",
+            "The current version is JIPipe",
+            "You can update to JIPipe",
+            "Automatically update JIPipe",
+            "Update (5s)",
+            "Skip",
+            "Cancel",
+        ] {
+            assert!(
+                all_text(&shapes).iter().any(|t| t.contains(needle)),
+                "missing: {needle} in {:?}",
+                all_text(&shapes)
+            );
+        }
+    }
+
+    #[test]
+    fn render_prompt_shows_changelog_row_only_with_url() {
+        // MockupState::UpdateAvailable carries changelog_url: Some(...) → the
+        // row (and its "here" hyperlink) render:
+        let shapes = render_shapes(
+            MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+            egui::Theme::Light,
+        );
+        assert!(
+            all_text(&shapes)
+                .iter()
+                .any(|t| t.contains("Read more about the update"))
+        );
+        assert!(all_text(&shapes).iter().any(|t| t == "here"));
+        // The same state with changelog_url: None (old CMS) renders neither:
+        let GuiState::UpdateAvailable { mut snapshot, current } =
+            MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)")
+        else {
+            panic!("expected UpdateAvailable state")
+        };
+        snapshot.changelog_url = None;
+        let shapes = render_shapes(
+            GuiState::UpdateAvailable { snapshot, current },
+            egui::Theme::Light,
+        );
+        assert!(
+            !all_text(&shapes)
+                .iter()
+                .any(|t| t.contains("Read more about the update")),
+            "texts: {:?}",
+            all_text(&shapes)
+        );
+    }
+
+    #[test]
+    fn render_prompt_update_button_paints_primary_fill() {
+        let shapes = render_shapes(
+            MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+            egui::Theme::Light,
+        );
+        assert!(rect_fills(&shapes).contains(&theme::LIGHT.primary_fill));
+    }
+
+    #[test]
+    fn prompt_arms_countdown_on_first_render_when_auto_update_is_on() {
+        // Entering the prompt (fresh app, auto_update defaults true, armed)
+        // must start the 5 s countdown so the button reads "Update (5s)".
+        let (mut app, _tx) = LauncherApp::new_with_channel_for_testing(
+            MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+            None,
+        );
+        assert!(app.countdown_deadline.is_none(), "not armed before render");
+        let ctx = egui::Context::default();
+        // Render through `ctx.run` like `render_shapes`: egui requires a
+        // running pass before any layout call.
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
+        ));
+        ctx.run(input, |ctx| {
+            let state = app.state.clone();
+            let _ = egui::CentralPanel::default().show(ctx, |ui| {
+                app.draw_body(ui, &state, theme::Brightness::Light);
+            });
+        });
+        assert!(app.countdown_deadline.is_some(), "armed on first render");
+        // A second render must NOT re-arm (deadline unchanged).
+        let deadline = app.countdown_deadline;
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
+        ));
+        ctx.run(input, |ctx| {
+            let state = app.state.clone();
+            let _ = egui::CentralPanel::default().show(ctx, |ui| {
+                app.draw_body(ui, &state, theme::Brightness::Light);
+            });
+        });
+        assert_eq!(app.countdown_deadline, deadline, "no re-arm on re-render");
+    }
+
+    #[test]
+    fn prompt_does_not_arm_countdown_when_auto_update_is_disabled() {
+        let (mut app, _tx) = LauncherApp::new_with_channel_for_testing(
+            MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+            None,
+        );
+        app.config.auto_update = false;
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
+        ));
+        ctx.run(input, |ctx| {
+            let state = app.state.clone();
+            let _ = egui::CentralPanel::default().show(ctx, |ui| {
+                app.draw_body(ui, &state, theme::Brightness::Light);
+            });
+        });
+        assert!(app.countdown_deadline.is_none());
+    }
+
+    #[test]
+    fn should_prompt_update_truth_table() {
+        assert!(should_prompt_update(
+            Some("6.0.0 (snapshot 1)"),
+            "6.0.0 (snapshot 2)",
+            true
+        ));
+        // Up to date:
+        assert!(!should_prompt_update(
+            Some("6.0.0 (snapshot 2)"),
+            "6.0.0 (snapshot 2)",
+            true
+        ));
+        // First run: auto-install, no prompt:
+        assert!(!should_prompt_update(None, "6.0.0 (snapshot 2)", false));
+        // Config version set but instance dir gone: no prompt, auto-install path:
+        assert!(!should_prompt_update(
+            Some("6.0.0 (snapshot 1)"),
+            "6.0.0 (snapshot 2)",
+            false
+        ));
+    }
+
+    #[test]
+    fn cancelled_download_returns_to_prompt_without_countdown() {
+        let (mut app, tx) = LauncherApp::new_with_channel_for_testing(GuiState::Checking, None);
+        let ctx = egui::Context::default();
+        let snapshot = MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)");
+        let GuiState::UpdateAvailable { snapshot, .. } = snapshot else {
+            panic!()
+        };
+        tx.send(ProgressMessage::UpdateAvailable {
+            snapshot,
+            current: "6.0.0 (snapshot 41)".into(),
+        })
+        .unwrap();
+        app.poll_messages(&ctx);
+        // Arming happens on the first render of the prompt (Task 6 ruling).
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
+        ));
+        ctx.run(input, |ctx| {
+            let state = app.state.clone();
+            let _ = egui::CentralPanel::default().show(ctx, |ui| {
+                app.draw_body(ui, &state, theme::Brightness::Light);
+            });
+        });
+        assert!(
+            app.countdown_deadline.is_some(),
+            "armed while auto_update defaults true"
+        );
+        tx.send(ProgressMessage::Cancelled).unwrap();
+        app.poll_messages(&ctx);
+        assert!(matches!(app.state, GuiState::UpdateAvailable { .. }));
+        assert!(
+            !app.countdown_armed && app.countdown_deadline.is_none(),
+            "no re-arm after cancel"
+        );
+        // And a re-render must NOT re-arm the countdown after the cancel.
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
+        ));
+        ctx.run(input, |ctx| {
+            let state = app.state.clone();
+            let _ = egui::CentralPanel::default().show(ctx, |ui| {
+                app.draw_body(ui, &state, theme::Brightness::Light);
+            });
+        });
+        assert!(app.countdown_deadline.is_none(), "stays disarmed");
+    }
+
+    #[test]
+    fn resolve_intent_prefers_explicit_click_over_countdown_expiry() {
+        // The countdown may expire in the exact frame the user clicks
+        // Cancel/Skip (~16 ms window at the 0 s boundary). The explicit
+        // intent must win — the auto-fire only applies when the user
+        // clicked nothing.
+        assert_eq!(
+            resolve_intent(UserIntent::CancelUpdate, true),
+            UserIntent::CancelUpdate
+        );
+        assert_eq!(
+            resolve_intent(UserIntent::SkipUpdate, true),
+            UserIntent::SkipUpdate
+        );
+        assert_eq!(
+            resolve_intent(UserIntent::None, true),
+            UserIntent::StartUpdate
+        );
+        assert_eq!(resolve_intent(UserIntent::None, false), UserIntent::None);
+        assert_eq!(
+            resolve_intent(UserIntent::Retry, false),
+            UserIntent::Retry
+        );
+    }
+
+    #[test]
+    fn skip_update_clears_the_countdown_and_reports_failure_without_instance() {
+        // Skip (even when the launch fails — the plausible reason someone
+        // skips) must clear the countdown: a Retry then re-arms a FRESH 5 s
+        // window instead of instantly auto-starting the skipped update.
+        let (mut app, _tx) = LauncherApp::new_with_channel_for_testing(
+            MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+            None,
+        );
+        app.countdown_deadline =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        app.config.installed_version = Some("6.0.0 (snapshot 41)".to_string());
+        let empty = std::env::temp_dir().join(format!(
+            "jipipe-launcher-test-skip-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&empty).unwrap();
+        let launched = app.skip_update_in(&empty);
+        let _ = std::fs::remove_dir_all(&empty);
+        assert!(!launched, "an empty instance dir cannot launch");
+        assert!(
+            matches!(app.state, GuiState::Error(_)),
+            "launch failure must surface as the Error screen"
+        );
+        assert!(
+            app.countdown_deadline.is_none(),
+            "leaving the prompt must clear the countdown"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skip_update_success_does_not_invent_an_installed_version() {
+        use std::os::unix::fs::PermissionsExt;
+        // Success path with a fake executable (a shell script that exits
+        // immediately): Skip must persist last_checked but must NOT write a
+        // made-up version into installed_version (the blank-version edge).
+        //
+        // Fully hermetic: the fake install lives in a temp dir (named after
+        // the real jaunch executable for this platform) and the config is
+        // saved to a temp file via `config_path_override` — the real user
+        // instance dir and settings.json are never touched. (An earlier
+        // draft of this test used `instance::get_instance_dir()` directly —
+        // that deleted the real installed snapshot. Never point tests at the
+        // real data dir.)
+        let (mut app, _tx) = LauncherApp::new_with_channel_for_testing(
+            MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+            None,
+        );
+        assert!(app.config.installed_version.is_none());
+
+        let dir = std::env::temp_dir().join(format!(
+            "jipipe-launcher-test-skip-ok-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(crate::platform::jaunch_executable_name(LaunchMode::Jipipe));
+        std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let settings = std::env::temp_dir().join(format!(
+            "jipipe-launcher-test-skip-ok-settings-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        app.config_path_override = Some(settings.clone());
+
+        let launched = app.skip_update_in(&dir);
+        assert!(launched, "the fake executable must spawn");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let saved = Config::load_from(&settings);
+        let _ = std::fs::remove_file(&settings);
+        assert!(
+            saved.installed_version.is_none(),
+            "Skip must not invent an installed version (got {:?})",
+            saved.installed_version
+        );
+        assert!(saved.last_checked.is_some(), "last_checked is stamped");
+    }
+
+    #[test]
+    fn render_prompt_shows_unknown_for_a_blank_current_version() {
+        // Corrupted settings with the instance dir intact can leave the
+        // current version blank; the row must not read "… is JIPipe " with a
+        // trailing blank.
+        let snapshot = api::SnapshotInfo {
+            version: "6.0.0 (snapshot 42)".to_string(),
+            downloads: Vec::new(),
+            release_date: None,
+            launcher_version: None,
+            changelog_url: None,
+        };
+        let shapes = render_shapes(
+            GuiState::UpdateAvailable {
+                snapshot,
+                current: String::new(),
+            },
+            egui::Theme::Light,
+        );
+        assert!(
+            all_text(&shapes)
+                .iter()
+                .any(|t| t.contains("The current version is JIPipe unknown")),
+            "texts: {:?}",
+            all_text(&shapes)
+        );
+    }
+
+    #[test]
+    fn probe_render_texts() {
+        let ctx = egui::Context::default();
+        ctx.set_theme(egui::Theme::Light);
+        let brightness = theme::brightness_of(Some(egui::Theme::Light));
+        theme::apply(&ctx, brightness);
+        let mut app = LauncherApp::new_for_testing(GuiState::Downloading {
+            version: "6.0.0-snapshot42".into(),
+            downloaded: 512 * 1024 * 1024,
+            total: 1024 * 1024 * 1024,
+            speed_bps: 15.0 * 1024.0 * 1024.0,
+        });
+        let shown = app.state.clone();
+        let mut input = egui::RawInput::default();
+        input.system_theme = Some(egui::Theme::Light);
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
+        ));
+        let full = ctx.run(input, |ctx| {
+            let _ = egui::CentralPanel::default().show(ctx, |ui| {
+                app.draw_body(ui, &shown, brightness);
+            });
+        });
+        for (i, cs) in full.shapes.iter().enumerate() {
+            match &cs.shape {
+                egui::Shape::Text(t) => eprintln!(
+                    "SHAPE{i} TEXT pos={:?} clip={:?} text={:?}",
+                    t.pos,
+                    cs.clip_rect,
+                    t.galley.text()
+                ),
+                egui::Shape::Rect(r) => {
+                    eprintln!("SHAPE{i} RECT fill={:?} rect={:?}", r.fill, r.rect)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Rect sizes of every drawn icon/logo (a textured mesh quad or a
+    /// textured path — egui's Image widget paints rounded textures as
+    /// paths) — used to assert icons are drawn at their native sizes, never
+    /// scaled.
+    fn image_rect_sizes(shapes: &[egui::epaint::ClippedShape]) -> Vec<(f32, f32)> {
+        shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                // Icons are drawn via `Painter::image` → a textured quad mesh.
+                egui::Shape::Mesh(mesh) if !mesh.vertices.is_empty() => {
+                    let r = mesh.calc_bounds();
+                    Some((r.width(), r.height()))
+                }
+                // The Image widget paints rounded textures as paths.
+                egui::Shape::Path(p) => {
+                    let r = p.visual_bounding_rect();
+                    Some((r.width(), r.height()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn render_prompt_uses_24px_row_icons_and_16px_button_icons() {
+        let shapes = render_shapes(
+            MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+            egui::Theme::Light,
+        );
+        let sizes = image_rect_sizes(&shapes);
+        // Info rows draw the 24 px set (info, download, search)…
+        let rows = sizes.iter().filter(|s| *s == &(24.0, 24.0)).count();
+        assert!(rows >= 3, "expected >=3 24px row icons, got {sizes:?}");
+        // …and the button row the 16 px set (cancel, skip, update).
+        let buttons = sizes.iter().filter(|s| *s == &(16.0, 16.0)).count();
+        assert!(buttons >= 3, "expected >=3 16px button icons, got {sizes:?}");
+        // Nothing is scaled to an in-between size (the ~352x100 header
+        // lockup is the only other legitimate image).
+        let logo_w = 100.0 * 1024.0 / 291.0;
+        assert!(
+            sizes
+                .iter()
+                .all(|s| *s == (16.0, 16.0)
+                    || *s == (24.0, 24.0)
+                    || ((s.0 - logo_w).abs() < 0.5 && (s.1 - 100.0).abs() < 0.5)),
+            "icons must be drawn 1:1, got {sizes:?}"
+        );
+    }
+
+    #[test]
+    fn render_error_screen_uses_jipipe_buttons() {
+        let shapes = render_shapes(
+            GuiState::Error("Something went wrong".to_string()),
+            egui::Theme::Light,
+        );
+        // The Retry/Close buttons draw their 16 px icons (reload, close-tab).
+        let sizes = image_rect_sizes(&shapes);
+        assert!(
+            sizes.iter().filter(|s| *s == &(16.0, 16.0)).count() >= 2,
+            "both error buttons must carry unscaled 16px icons, got {sizes:?}"
+        );
+        assert!(all_text(&shapes).iter().any(|t| t == "Retry"));
+        assert!(all_text(&shapes).iter().any(|t| t == "Close"));
+    }
+
+    #[test]
+    fn downloading_progress_bar_pins_to_bottom_with_cancel() {
+        let shapes = render_shapes(
+            GuiState::Downloading {
+                version: "6.0.0-snapshot42".to_string(),
+                downloaded: 512 * 1024 * 1024,
+                total: 1024 * 1024 * 1024,
+                speed_bps: 15.0 * 1024.0 * 1024.0,
+            },
+            egui::Theme::Light,
+        );
+        // The periwinkle bar sits at the bottom of the window (above the
+        // mode footer), not in the centered content block.
+        let bar_bottom = shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r) if r.fill == theme::LIGHT.progress_fill => {
+                    Some(r.rect.max.y)
+                }
+                _ => None,
+            })
+            .fold(0.0_f32, f32::max);
+        assert!(
+            bar_bottom >= WINDOW_SIZE[1] as f32 - 80.0,
+            "the progress bar must be pinned near the window bottom (bar bottom: {bar_bottom})"
+        );
+        assert!(text_section_color(&shapes, "Cancel").is_some());
+        assert!(all_text(&shapes).iter().any(|t| t == "50.0%"));
+    }
+
+    /// Texture id of the header lockup (the only drawn image ~100 px tall).
+    fn logo_texture_id(shapes: &[egui::epaint::ClippedShape]) -> Option<egui::TextureId> {
+        shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Mesh(m) if m.calc_bounds().height() >= 90.0 => Some(m.texture_id),
+                _ => None,
+            })
+            .next()
+    }
+
+    /// Bounding rect of the header lockup (the only drawn image ~100 px tall).
+    fn logo_rect(shapes: &[egui::epaint::ClippedShape]) -> Option<egui::Rect> {
+        shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Mesh(m) if m.calc_bounds().height() >= 90.0 => Some(m.calc_bounds()),
+                _ => None,
+            })
+            .next()
+    }
+
+    #[test]
+    fn header_draws_only_the_bundled_lockup() {
+        let shapes = render_shapes(GuiState::Checking, egui::Theme::Light);
+        // The bundled lockup carries the wordmark — the code must NOT retype
+        // it (a self-drawn "JIPipe" label next to the mark was exactly the
+        // fake lockup this replaces).
+        assert!(
+            !all_text(&shapes).iter().any(|t| t == "JIPipe"),
+            "the header must not draw the wordmark as text (texts: {:?})",
+            all_text(&shapes)
+        );
+        // The lockup is drawn at its native aspect (1024x291 light asset) at
+        // a 100 px height — not squeezed into a square.
+        let logo = logo_rect(&shapes).expect("the header lockup must render");
+        let expected_w = 100.0 * 1024.0 / 291.0;
+        assert!(
+            (logo.height() - 100.0).abs() < 0.5
+                && (logo.width() - expected_w).abs() < 0.5,
+            "the lockup must be drawn ~{expected_w:.1}x100 (got {logo:?})"
+        );
+        // Horizontally centered in the window (user feedback), with the
+        // defined top padding below the panel margin.
+        let center = logo.center().x;
+        assert!(
+            (center - WINDOW_SIZE[0] / 2.0).abs() < 0.5,
+            "the lockup must be centered (center x: {center})"
+        );
+        assert!(
+            (logo.min.y - (8.0 + HEADER_TOP_PADDING)).abs() < 0.5,
+            "the lockup must sit HEADER_TOP_PADDING below the top margin (min y: {})",
+            logo.min.y
+        );
+    }
+
+    #[test]
+    fn header_logo_texture_switches_with_theme() {
+        let light = logo_texture_id(&render_shapes(GuiState::Checking, egui::Theme::Light));
+        let dark = logo_texture_id(&render_shapes(GuiState::Checking, egui::Theme::Dark));
+        // The light and dark renditions are distinct assets.
+        assert!(light.is_some() && dark.is_some(), "both tones must render the lockup");
+        assert_ne!(light, dark, "dark theme must use the dark lockup rendition");
+    }
+
+    #[test]
+    fn changelog_link_sits_tight_after_the_label() {
+        let shapes = render_shapes(
+            MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+            egui::Theme::Light,
+        );
+        // The label must not carry a trailing space (it stacked with the
+        // widget spacing into a visible padding gap before "here").
+        assert!(
+            !all_text(&shapes).iter().any(|t| t.ends_with("update ")),
+            "the changelog label must not end with a space (texts: {:?})",
+            all_text(&shapes)
+        );
+        // And the word gap to the link stays a normal space width (≤ 8 px).
+        let label_end = shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Read more about the update" => {
+                    Some(t.pos.x + t.galley.rect.width())
+                }
+                _ => None,
+            })
+            .next()
+            .expect("changelog label must render");
+        let here_start = shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text() == "here" => Some(t.pos.x),
+                _ => None,
+            })
+            .next()
+            .expect("'here' link must render");
+        let gap = here_start - label_end;
+        assert!(
+            (0.0..=8.0).contains(&gap),
+            "the gap between the label and 'here' must be a word space, got {gap:.1}px"
+        );
+    }
+
+    #[test]
+    fn drawn_images_are_pixel_aligned() {
+        // Fractional-position meshes are LINEAR-sampled and smear (the
+        // "weird antialiasing" the user flagged on button icons); every
+        // hand-drawn image must sit on whole pixels.
+        for shapes in [
+            render_shapes(
+                MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+                egui::Theme::Light,
+            ),
+            render_shapes(GuiState::Checking, egui::Theme::Light),
+        ] {
+            let images: Vec<egui::Rect> = shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Mesh(m) if !m.vertices.is_empty() => Some(m.calc_bounds()),
+                    _ => None,
+                })
+                .collect();
+            assert!(!images.is_empty(), "images must render");
+            for r in &images {
+                assert!(
+                    r.min.x.fract().abs() < 1e-3
+                        && r.min.y.fract().abs() < 1e-3,
+                    "image drawn at fractional position {r:?} — snap it to the pixel grid"
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_format_duration_seconds() {
@@ -1216,10 +2436,10 @@ mod tests {
         let mut input = egui::RawInput::default();
         input.system_theme = Some(system_theme);
         // Match the launcher's fixed window size so the centered widgets are
-        // within the visible area (mirrors the real 480x320 window).
+        // within the visible area (mirrors the real window).
         input.screen_rect = Some(egui::Rect::from_min_size(
             egui::pos2(0.0, 0.0),
-            egui::vec2(480.0, 320.0),
+            egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
         ));
         let full = ctx.run(input, |ctx| {
             let _ = egui::CentralPanel::default().show(ctx, |ui| {
@@ -1267,7 +2487,7 @@ mod tests {
     }
 
     #[test]
-    fn render_error_state_uses_jipipe_danger_and_muted() {
+    fn render_error_state_uses_jipipe_danger() {
         let shapes = render_shapes(
             GuiState::Error("Something went wrong".to_string()),
             egui::Theme::Light,
@@ -1278,11 +2498,12 @@ mod tests {
             Some(theme::LIGHT.danger),
             "the 'Error' heading must use the JIPipe danger color"
         );
-        // The mode footer uses JIPipe's muted color, not egui's gray.
-        assert_eq!(
-            text_section_color(&shapes, "Mode: JIPipe"),
-            Some(theme::LIGHT.muted),
-            "the mode footer must use the JIPipe muted color"
+        // No mode footer: the launcher ships compile-time-switched variants
+        // (work item #3), so a runtime "Mode: …" label makes no sense.
+        assert!(
+            text_section_color(&shapes, "Mode: JIPipe").is_none()
+                && text_section_color(&shapes, "Mode: ImageJ/Fiji").is_none(),
+            "the mode footer must be gone"
         );
     }
 
@@ -1372,11 +2593,6 @@ mod tests {
         assert!(fills.contains(&theme::DARK.progress_fill));
         // …but the dark track color.
         assert!(fills.contains(&theme::DARK.extreme_bg));
-        // And the muted footer switches to the dark muted color.
-        assert_eq!(
-            text_section_color(&shapes, "Mode: JIPipe"),
-            Some(theme::DARK.muted)
-        );
     }
 
     // ---------------------------------------------------------------------
@@ -1403,7 +2619,8 @@ mod tests {
         labels.sort_unstable();
         labels.dedup();
         assert_eq!(labels.len(), total, "each mockup state needs a distinct label");
-        assert_eq!(MockupState::ALL.len(), 9);
+        assert_eq!(MockupState::ALL.len(), 10);
+        assert!(MockupState::ALL.contains(&MockupState::UpdateAvailable));
     }
 
     #[test]
@@ -1532,11 +2749,6 @@ mod tests {
             fills.contains(&theme::DARK.extreme_bg),
             "dark selection must paint the dark progress-bar track (fills: {fills:?})"
         );
-        assert_eq!(
-            text_section_color(&shapes, "Mode: JIPipe"),
-            Some(theme::DARK.muted),
-            "footer must use the dark muted color"
-        );
     }
 
     fn all_text(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
@@ -1553,18 +2765,18 @@ mod tests {
     }
 
     #[test]
-    fn render_heading_uses_jipipe_huge_font_size() {
+    fn render_chrome_uses_heading_sizes() {
         let shapes = render_shapes(GuiState::Checking, egui::Theme::Light);
         assert_eq!(
-            text_section_font_size(&shapes, "JIPipe Launcher"),
+            text_section_font_size(&shapes, "Checking for latest snapshot..."),
             Some(theme::FONT_HUGE),
-            "the heading must use JIPipe's huge (16pt) font size"
+            "state headings must use JIPipe's huge (16pt) font size"
         );
     }
 
     #[test]
     fn update_failed_state_is_replaced_by_jipipe_flow() {
-        let (mut app, tx) = LauncherApp::new_with_channel_for_testing(GuiState::Checking);
+        let (mut app, tx) = LauncherApp::new_with_channel_for_testing(GuiState::Checking, None);
         let ctx = egui::Context::default();
         tx.send(ProgressMessage::UpdateFailed("checksum mismatch".into()))
             .unwrap();
@@ -1592,7 +2804,7 @@ mod tests {
         run_self_update_check_guarded(&tx, &ctx, |_, _| panic!("boom inside self-update"));
 
         // The UI state machine must show the transient internal-error screen.
-        let (mut app, _tx2) = LauncherApp::new_with_channel_for_testing(GuiState::Checking);
+        let (mut app, _tx2) = LauncherApp::new_with_channel_for_testing(GuiState::Checking, None);
         app.rx = rx;
         app.poll_messages(&ctx);
         assert!(

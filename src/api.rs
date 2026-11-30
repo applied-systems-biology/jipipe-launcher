@@ -9,7 +9,7 @@ pub struct ApiResponse {
     pub data: Option<ReleaseData>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ReleaseData {
     pub version: Option<String>,
     #[serde(rename = "release-date")]
@@ -18,6 +18,10 @@ pub struct ReleaseData {
     pub downloads: Option<Vec<ApiDownload>>,
     #[serde(rename = "launcherVersion", default)]
     pub launcher_version: Option<String>,
+    /// Public URL of the release's changelog (work item #3 will have the CMS
+    /// ship it; absent on today's responses, which hides the changelog row).
+    #[serde(rename = "changelogUrl", default)]
+    pub changelog_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -37,6 +41,7 @@ pub struct SnapshotInfo {
     pub downloads: Vec<DownloadInfo>,
     pub release_date: Option<String>,
     pub launcher_version: Option<String>,
+    pub changelog_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +85,7 @@ pub fn normalize(data: ReleaseData) -> SnapshotInfo {
         downloads,
         release_date: data.release_date,
         launcher_version: data.launcher_version,
+        changelog_url: data.changelog_url,
     }
 }
 
@@ -115,6 +121,37 @@ pub fn select_platform_download(downloads: &[DownloadInfo]) -> Option<&DownloadI
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_changelog_url_parses_when_present() {
+        let json = r#"{"data": {"version": "6.0.0", "changelogUrl": "https://jipipe.hki-jena.de/changes/6.1.0"}}"#;
+        let resp: ApiResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            resp.data.unwrap().changelog_url.as_deref(),
+            Some("https://jipipe.hki-jena.de/changes/6.1.0")
+        );
+    }
+
+    #[test]
+    fn test_changelog_url_absent_keeps_parsing() {
+        // Old CMS responses have no changelogUrl at all.
+        let json = r#"{"data": {"version": "6.0.0"}}"#;
+        let resp: ApiResponse = serde_json::from_str(json).unwrap();
+        assert!(resp.data.unwrap().changelog_url.is_none());
+    }
+
+    #[test]
+    fn normalize_surfaces_changelog_url() {
+        let info = normalize(ReleaseData {
+            version: Some("6.0.0".into()),
+            changelog_url: Some("https://example.com/changes".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            info.changelog_url.as_deref(),
+            Some("https://example.com/changes")
+        );
+    }
 
     #[test]
     fn test_deserialize_api_response() {

@@ -10,7 +10,8 @@
 //! The launcher follows the OS theme and re-applies it whenever the system
 //! theme changes.
 
-use egui::{Color32, FontId, TextStyle, Visuals};
+use egui::{Color32, FontId, TextureHandle, TextStyle, Visuals};
+use std::sync::Arc;
 
 /// Brightness of the active JIPipe style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +34,13 @@ pub struct Palette {
     pub hyperlink: Color32,
     pub extreme_bg: Color32,
     pub progress_fill: Color32,
+    /// Fill of the JIPipe primary button
+    /// (`parameter-action/highlighted` in figcraft-library-jipipe).
+    pub primary_fill: Color32,
+    /// Text/icon color on the primary button (black/white by fill luminance).
+    pub primary_text: Color32,
+    /// The JIPipe brand blue (`brand/blue`; identical in both styles).
+    pub brand_blue: Color32,
 }
 
 /// The built-in "JIPipe Light" palette: defaults of
@@ -49,6 +57,9 @@ pub const LIGHT: Palette = Palette {
     hyperlink: Color32::from_rgb(0x67, 0xA5, 0xE0),
     extreme_bg: Color32::from_rgb(0xDF, 0xE1, 0xE5),
     progress_fill: Color32::from_rgb(0xA0, 0xBD, 0xF8),
+    primary_fill: Color32::from_rgb(0xC4, 0xD6, 0xFB),
+    primary_text: Color32::from_rgb(0x00, 0x00, 0x00),
+    brand_blue: Color32::from_rgb(0x65, 0xA4, 0xE3),
 };
 
 /// The built-in "JIPipe Dark" palette: values of the shipped
@@ -65,6 +76,9 @@ pub const DARK: Palette = Palette {
     hyperlink: Color32::from_rgb(0x34, 0x59, 0xA3),
     extreme_bg: Color32::from_rgb(0x39, 0x3B, 0x40),
     progress_fill: Color32::from_rgb(0xA0, 0xBD, 0xF8),
+    primary_fill: Color32::from_rgb(0x21, 0x28, 0x37),
+    primary_text: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    brand_blue: Color32::from_rgb(0x65, 0xA4, 0xE3),
 };
 
 /// Corner radius of buttons/fields in JIPipe's Modern theme (px).
@@ -75,6 +89,147 @@ pub const FONT_NORMAL: f32 = 12.0;
 pub const FONT_SMALL: f32 = 11.0;
 /// JIPipe style `font-size-huge`, used for headings.
 pub const FONT_HUGE: f32 = 16.0;
+
+/// The JIPipe product name as shown in the UI. Work item #6 runs the
+/// launcher on the snapshot channel under the standard name; work item #3
+/// flips this to the release-channel naming (e.g. "JIPipe Volvox").
+pub const PRODUCT_NAME: &str = "JIPipe";
+
+/// Java's `Color.darker()` (`JIPipeDesktopRoundedButtonUI` hover/pressed
+/// derivation): every channel multiplied by 0.7, truncated toward zero.
+pub fn darker(color: Color32) -> Color32 {
+    let f = |c: u8| ((c as f32 * 0.7).trunc()) as u8;
+    Color32::from_rgb(f(color.r()), f(color.g()), f(color.b()))
+}
+
+/// Draw size of a bundled icon. Icons are shipped per size and drawn 1:1 —
+/// never scaled (user decision, work item #6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IconSize {
+    /// 16 px — buttons.
+    Button,
+    /// 24 px — info/list rows.
+    List,
+}
+
+/// The bundled JIPipe icons for one brightness tone and one size
+/// (`packaging/icons/{light,dark}-{16,24}/`; see
+/// `packaging/icons/README.md` for provenance).
+pub struct IconSet {
+    pub info: TextureHandle,
+    pub download: TextureHandle,
+    pub search: TextureHandle,
+    pub close: TextureHandle,
+    pub gear: TextureHandle,
+    pub reload: TextureHandle,
+}
+
+impl IconSet {
+    #[allow(dead_code)] // set-level access is part of the asset API; callers use IconTextures::get
+    pub fn get(&self, icon: crate::widgets::Icon) -> &TextureHandle {
+        match icon {
+            crate::widgets::Icon::Info => &self.info,
+            crate::widgets::Icon::DownloadCircle => &self.download,
+            crate::widgets::Icon::Search => &self.search,
+            crate::widgets::Icon::Close => &self.close,
+            crate::widgets::Icon::Gear => &self.gear,
+            crate::widgets::Icon::Reload => &self.reload,
+        }
+    }
+}
+
+/// Both icon tones at both sizes, loaded once; brightness and draw size pick
+/// the texture at draw time (the launcher follows the live system theme).
+pub struct IconTextures {
+    light_button: IconSet,
+    dark_button: IconSet,
+    light_list: IconSet,
+    dark_list: IconSet,
+}
+
+fn load_icon_texture(
+    ctx: &egui::Context,
+    name: &str,
+    bytes: &[u8],
+) -> Option<TextureHandle> {
+    let rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    Some(ctx.load_texture(name, color, egui::TextureOptions::LINEAR))
+}
+
+impl IconTextures {
+    /// Decode all bundled icons; `None` if any PNG fails (the UI then omits
+    /// the icons, like the logo).
+    pub fn load(ctx: &egui::Context) -> Option<IconTextures> {
+        // `close-tab.png` has no 24 px variant in JIPipe's icon set (it is a
+        // button-only glyph), so the list set reuses nothing — it simply
+        // carries the five row/button glyphs that exist at 24 px. `get` for
+        // `Icon::Close` at `IconSize::List` falls back to the 16 px texture.
+        macro_rules! set {
+            ($tone:literal, $size:literal, $close:expr) => {
+                IconSet {
+                    info: load_icon_texture(
+                        ctx,
+                        concat!("icon-info-", $tone, "-", $size),
+                        include_bytes!(concat!(
+                            "../packaging/icons/", $tone, "-", $size, "/circle-info.png"
+                        )),
+                    )?,
+                    download: load_icon_texture(
+                        ctx,
+                        concat!("icon-download-", $tone, "-", $size),
+                        include_bytes!(concat!(
+                            "../packaging/icons/", $tone, "-", $size, "/download.png"
+                        )),
+                    )?,
+                    search: load_icon_texture(
+                        ctx,
+                        concat!("icon-search-", $tone, "-", $size),
+                        include_bytes!(concat!(
+                            "../packaging/icons/", $tone, "-", $size, "/search.png"
+                        )),
+                    )?,
+                    close: load_icon_texture(
+                        ctx,
+                        concat!("icon-close-", $tone, "-", $size),
+                        $close,
+                    )?,
+                    gear: load_icon_texture(
+                        ctx,
+                        concat!("icon-gear-", $tone, "-", $size),
+                        include_bytes!(concat!(
+                            "../packaging/icons/", $tone, "-", $size, "/gear.png"
+                        )),
+                    )?,
+                    reload: load_icon_texture(
+                        ctx,
+                        concat!("icon-reload-", $tone, "-", $size),
+                        include_bytes!(concat!(
+                            "../packaging/icons/", $tone, "-", $size, "/reload.png"
+                        )),
+                    )?,
+                }
+            };
+        }
+        Some(IconTextures {
+            light_button: set!("light", "16", include_bytes!("../packaging/icons/light-16/close-tab.png")),
+            dark_button: set!("dark", "16", include_bytes!("../packaging/icons/dark-16/close-tab.png")),
+            light_list: set!("light", "24", include_bytes!("../packaging/icons/light-16/close-tab.png")),
+            dark_list: set!("dark", "24", include_bytes!("../packaging/icons/dark-16/close-tab.png")),
+        })
+    }
+
+    /// The set matching the given brightness and draw size.
+    pub fn set(&self, brightness: Brightness, size: IconSize) -> &IconSet {
+        match (brightness, size) {
+            (Brightness::Light, IconSize::Button) => &self.light_button,
+            (Brightness::Dark, IconSize::Button) => &self.dark_button,
+            (Brightness::Light, IconSize::List) => &self.light_list,
+            (Brightness::Dark, IconSize::List) => &self.dark_list,
+        }
+    }
+}
 
 /// Pick the brightness from an egui theme (e.g. `Context::system_theme()`).
 /// Defaults to light when the theme is unknown.
@@ -152,36 +307,103 @@ pub fn text_styles() -> std::collections::BTreeMap<TextStyle, FontId> {
     ])
 }
 
-/// Apply the given brightness to the context: visuals + text styles.
-/// Idempotent, so it can be re-run whenever the system theme changes.
+/// The UI font: Ubuntu as a variable font whose **default instance is
+/// Regular (400)**. egui bundles only Ubuntu-Light (weight 300), whose
+/// hairline stems smear into gray AA at the JIPipe font sizes — the
+/// "broken antialiasing / hinting" look the user flagged (work item #6,
+/// second correction round). Ubuntu Font Licence — see
+/// `packaging/fonts/README.md`.
+const UI_FONT_TTF: &[u8] = include_bytes!("../packaging/fonts/Ubuntu-VariableFont.ttf");
+
+/// The font definitions for the JIPipe look: regular-weight Ubuntu first,
+/// egui's stock fonts (emoji etc.) kept as fallbacks.
+pub fn font_definitions() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "ubuntu-variable".to_owned(),
+        Arc::new(egui::FontData::from_static(UI_FONT_TTF)),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, "ubuntu-variable".to_owned());
+    fonts
+}
+
+/// Apply the given brightness to the context: visuals + text styles + fonts.
+/// Idempotent, so it can be re-run whenever the system theme changes
+/// (`set_fonts` skips identical definitions, so re-running is cheap).
 pub fn apply(ctx: &egui::Context, brightness: Brightness) {
     ctx.set_visuals(brightness.visuals());
+    ctx.set_fonts(font_definitions());
     ctx.style_mut(|style| {
         style.text_styles = text_styles();
     });
 }
 
-/// Decode the bundled launcher brand logo (512x512 PNG) to unmultiplied RGBA
-/// bytes plus its dimensions.
-fn decode_logo() -> Result<(Vec<u8>, u32, u32), image::ImageError> {
-    let rgba =
-        image::load_from_memory(include_bytes!("../packaging/appimage/jipipe-launcher.png"))?
-            .to_rgba8();
+/// Decode a bundled PNG to unmultiplied RGBA bytes plus its dimensions.
+fn decode_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), image::ImageError> {
+    let rgba = image::load_from_memory(bytes)?.to_rgba8();
     let (w, h) = (rgba.width(), rgba.height());
     Ok((rgba.into_raw(), w, h))
 }
 
-/// The logo as an in-memory image for display inside the app (e.g. the
-/// header above the title).
-pub fn load_logo() -> Result<egui::ColorImage, image::ImageError> {
-    let (rgba, w, h) = decode_logo()?;
-    Ok(egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba))
+/// The header lockup for the light theme (the supplied `jipipe-v3.png`;
+/// 1024x291, wordmark baked into the PNG).
+pub const HEADER_LOGO_LIGHT_PNG: &[u8] = include_bytes!("../packaging/logos/jipipe-v3.png");
+
+/// The header lockup for the dark theme (the supplied `jipipe-v3-dark.png`;
+/// 923x253 — the dark rendition has slightly different proportions, so each
+/// tone is drawn at its own native aspect).
+pub const HEADER_LOGO_DARK_PNG: &[u8] = include_bytes!("../packaging/logos/jipipe-v3-dark.png");
+
+/// The Volvox header lockup for the light theme, bundled ahead of work item
+/// #3 (user decision, work item #6): #3 swaps the header asset to this —
+/// an asset change only, no code. `allow(dead_code)` until then.
+#[allow(dead_code)]
+pub const HEADER_LOGO_VOLVOX_LIGHT_PNG: &[u8] =
+    include_bytes!("../packaging/logos/jipipe-v3-volvox-svg.png");
+
+/// The Volvox header lockup for the dark theme (see
+/// [`HEADER_LOGO_VOLVOX_LIGHT_PNG`]).
+#[allow(dead_code)]
+pub const HEADER_LOGO_VOLVOX_DARK_PNG: &[u8] =
+    include_bytes!("../packaging/logos/jipipe-v3-volvox-svg-dark.png");
+
+/// The square Volvox mark for the future window icon of the Volvox variant
+/// (work item #3). Window icons are square OS convention; the header uses
+/// the wide lockups above.
+#[allow(dead_code)]
+pub const VOLVOX_WINDOW_ICON_PNG: &[u8] = include_bytes!("../packaging/logos/jipipe-512-v3-volvox.png");
+
+/// The square brand mark for the native window icon (OS convention — the
+/// header shows the wide lockup with the baked-in wordmark instead).
+pub const WINDOW_ICON_PNG: &[u8] = include_bytes!("../packaging/logos/jipipe-512-v3.png");
+
+/// Decode a bundled logo PNG into an egui image for GPU upload.
+fn decode_logo_image(bytes: &[u8]) -> Result<egui::ColorImage, image::ImageError> {
+    let (rgba, w, h) = decode_png(bytes)?;
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        [w as usize, h as usize],
+        &rgba,
+    ))
 }
 
-/// The logo as `egui::IconData` (unmultiplied RGBA bytes + size) for the
-/// native window icon.
+/// The header lockup for the given theme tone as an in-memory image for
+/// display in the header (the wordmark is part of the asset — never retyped
+/// as UI text).
+pub fn load_header_logo(brightness: Brightness) -> Result<egui::ColorImage, image::ImageError> {
+    decode_logo_image(match brightness {
+        Brightness::Light => HEADER_LOGO_LIGHT_PNG,
+        Brightness::Dark => HEADER_LOGO_DARK_PNG,
+    })
+}
+
+/// The window icon as `egui::IconData` (unmultiplied RGBA bytes + size) for
+/// the native window icon — the square brand mark.
 pub fn window_icon() -> Option<egui::IconData> {
-    match decode_logo() {
+    match decode_png(WINDOW_ICON_PNG) {
         Ok((rgba, width, height)) => Some(egui::IconData { rgba, width, height }),
         Err(e) => {
             eprintln!("Failed to decode window icon: {e}");
@@ -203,6 +425,97 @@ mod tests {
     }
 
     #[test]
+    fn ui_font_is_regular_weight_ubuntu() {
+        // egui bundles Ubuntu-Light (weight 300): at the JIPipe font sizes its
+        // hairline stems smear into gray — the "broken antialiasing" the user
+        // flagged. The UI must use the bundled Ubuntu variable font whose
+        // default instance is Regular (400).
+        let defs = font_definitions();
+        assert_eq!(
+            defs.families
+                .get(&egui::FontFamily::Proportional)
+                .expect("proportional family")
+                .first(),
+            Some(&"ubuntu-variable".to_owned()),
+            "the regular-weight Ubuntu font must be the primary UI font"
+        );
+        assert!(
+            UI_FONT_TTF.len() > 500_000,
+            "the bundled font file must be present"
+        );
+    }
+
+    #[test]
+    fn darker_matches_java_color_darker() {
+        // Java `Color.darker()` multiplies every channel by 0.7 and truncates.
+        // LIGHT primary #c4d6fb → #8995af ; DARK primary #212837 → #171c26
+        assert_eq!(
+            darker(Color32::from_rgb(0xC4, 0xD6, 0xFB)),
+            Color32::from_rgb(0x89, 0x95, 0xAF)
+        );
+        assert_eq!(
+            darker(Color32::from_rgb(0x21, 0x28, 0x37)),
+            Color32::from_rgb(0x17, 0x1C, 0x26)
+        );
+        assert_eq!(darker(Color32::BLACK), Color32::BLACK);
+    }
+
+    #[test]
+    fn palettes_carry_primary_and_brand_tokens() {
+        // figcraft-library-jipipe: parameter-action/highlighted (primary button
+        // fill), foreground picked by the fill's luminance, and brand/blue.
+        assert_eq!(LIGHT.primary_fill, Color32::from_rgb(0xC4, 0xD6, 0xFB));
+        assert_eq!(LIGHT.primary_text, Color32::BLACK);
+        assert_eq!(DARK.primary_fill, Color32::from_rgb(0x21, 0x28, 0x37));
+        assert_eq!(DARK.primary_text, Color32::WHITE);
+        assert_eq!(LIGHT.brand_blue, Color32::from_rgb(0x65, 0xA4, 0xE3));
+        assert_eq!(DARK.brand_blue, LIGHT.brand_blue);
+    }
+
+    #[test]
+    fn icons_load_in_both_tones_and_sizes() {
+        let ctx = egui::Context::default();
+        let icons = IconTextures::load(&ctx).expect("bundled JIPipe icons must decode");
+        use crate::widgets::Icon;
+        // Buttons carry 16 px icons, list rows 24 px — drawn 1:1, never scaled.
+        assert_eq!(
+            icons
+                .set(Brightness::Light, IconSize::Button)
+                .get(Icon::Info)
+                .size_vec2(),
+            egui::vec2(16.0, 16.0)
+        );
+        assert_eq!(
+            icons
+                .set(Brightness::Light, IconSize::List)
+                .get(Icon::Info)
+                .size_vec2(),
+            egui::vec2(24.0, 24.0)
+        );
+        // Distinct per glyph, per size and per tone.
+        assert_ne!(
+            icons.set(Brightness::Light, IconSize::Button).get(Icon::Info).id(),
+            icons.set(Brightness::Light, IconSize::Button).get(Icon::Gear).id()
+        );
+        assert_ne!(
+            icons.set(Brightness::Light, IconSize::Button).get(Icon::Info).id(),
+            icons.set(Brightness::Dark, IconSize::Button).get(Icon::Info).id()
+        );
+        assert_ne!(
+            icons.set(Brightness::Light, IconSize::Button).get(Icon::Info).id(),
+            icons.set(Brightness::Light, IconSize::List).get(Icon::Info).id()
+        );
+        // Reload exists at button size for the Error screen's Retry button.
+        assert_eq!(
+            icons
+                .set(Brightness::Dark, IconSize::Button)
+                .get(Icon::Reload)
+                .size_vec2(),
+            egui::vec2(16.0, 16.0)
+        );
+    }
+
+    #[test]
     fn light_palette_matches_jipipe_light_defaults() {
         assert_eq!(LIGHT.window_background, Color32::from_rgb(0xEB, 0xEC, 0xF0));
         assert_eq!(LIGHT.panel_background, Color32::from_rgb(0xFF, 0xFF, 0xFF));
@@ -218,6 +531,9 @@ mod tests {
         assert_eq!(LIGHT.hyperlink, Color32::from_rgb(0x67, 0xA5, 0xE0));
         assert_eq!(LIGHT.extreme_bg, Color32::from_rgb(0xDF, 0xE1, 0xE5));
         assert_eq!(LIGHT.progress_fill, Color32::from_rgb(0xA0, 0xBD, 0xF8));
+        assert_eq!(LIGHT.primary_fill, Color32::from_rgb(0xC4, 0xD6, 0xFB));
+        assert_eq!(LIGHT.primary_text, Color32::BLACK);
+        assert_eq!(LIGHT.brand_blue, Color32::from_rgb(0x65, 0xA4, 0xE3));
     }
 
     #[test]
@@ -233,6 +549,9 @@ mod tests {
         assert_eq!(DARK.hyperlink, Color32::from_rgb(0x34, 0x59, 0xA3));
         assert_eq!(DARK.extreme_bg, Color32::from_rgb(0x39, 0x3B, 0x40));
         assert_eq!(DARK.progress_fill, Color32::from_rgb(0xA0, 0xBD, 0xF8));
+        assert_eq!(DARK.primary_fill, Color32::from_rgb(0x21, 0x28, 0x37));
+        assert_eq!(DARK.primary_text, Color32::WHITE);
+        assert_eq!(DARK.brand_blue, Color32::from_rgb(0x65, 0xA4, 0xE3));
     }
 
     #[test]
@@ -318,11 +637,30 @@ mod tests {
     }
 
     #[test]
-    fn logo_decodes_to_512x512_rgba() {
-        let logo = load_logo().expect("logo PNG must decode");
-        assert_eq!(logo.width(), 512);
-        assert_eq!(logo.height(), 512);
-        assert_eq!(logo.pixels.len(), 512 * 512);
+    fn header_lockups_decode_per_tone() {
+        // The header assets are the supplied lockups WITH the wordmark baked
+        // in (light 1024x291, dark 923x253). The exact dimensions pin the
+        // correct files: a square-mark swap fails here.
+        let light = load_header_logo(Brightness::Light).expect("light lockup must decode");
+        assert_eq!((light.width(), light.height()), (1024, 291));
+        let dark = load_header_logo(Brightness::Dark).expect("dark lockup must decode");
+        assert_eq!((dark.width(), dark.height()), (923, 253));
+    }
+
+    #[test]
+    fn volvox_logos_are_bundled_for_work_item_3() {
+        // The Volvox rebrand ships with the launcher already (user decision,
+        // work item #6); work item #3 swaps the header lockup + window icon
+        // to these assets. Decoding must work so the swap is asset-only.
+        let light = image::load_from_memory(HEADER_LOGO_VOLVOX_LIGHT_PNG)
+            .expect("volvox light lockup must decode");
+        assert_eq!((light.width(), light.height()), (1920, 546));
+        let dark = image::load_from_memory(HEADER_LOGO_VOLVOX_DARK_PNG)
+            .expect("volvox dark lockup must decode");
+        assert_eq!((dark.width(), dark.height()), (1731, 474));
+        let icon =
+            image::load_from_memory(VOLVOX_WINDOW_ICON_PNG).expect("volvox window icon must decode");
+        assert_eq!((icon.width(), icon.height()), (512, 512));
     }
 
     #[test]
