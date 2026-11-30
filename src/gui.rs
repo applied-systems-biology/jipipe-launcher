@@ -366,14 +366,15 @@ impl LauncherApp {
             // centers the cross axis in a row, so it cannot be used).
             let native = logo.size_vec2();
             let h = 100.0;
-            let w = h * native.x / native.y;
+            // Integer width so the centered rect can sit on the pixel grid.
+            let w = (h * native.x / native.y).round();
             let avail = ui.available_width();
             let x_off = ((avail - w) / 2.0).max(0.0);
             let cursor = ui.cursor().min;
-            let rect = Rect::from_min_size(
+            let rect = widgets::pixel_snapped(Rect::from_min_size(
                 pos2(cursor.x + x_off, cursor.y),
                 egui::vec2(w, h),
-            );
+            ));
             // Painted via `painter.image` (like the icons) rather than the
             // Image widget: the handle is already decoded in memory, and the
             // widget's texture-loader path would defer/pend the first draw.
@@ -629,6 +630,8 @@ impl LauncherApp {
             if let Some(icons) = icons {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                // Pixel-grid: fractional row stacking would smear the icon.
+                let rect = widgets::pixel_snapped(rect);
                 ui.painter().image(
                     icons.get(icon).id(),
                     rect,
@@ -711,6 +714,7 @@ impl LauncherApp {
                     if let Some(icons) = row_icons {
                         let (rect, _) =
                             ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                        let rect = widgets::pixel_snapped(rect);
                         ui.painter().image(
                             icons.get(widgets::Icon::Search).id(),
                             rect,
@@ -2239,6 +2243,36 @@ mod tests {
             (0.0..=8.0).contains(&gap),
             "the gap between the label and 'here' must be a word space, got {gap:.1}px"
         );
+    }
+
+    #[test]
+    fn drawn_images_are_pixel_aligned() {
+        // Fractional-position meshes are LINEAR-sampled and smear (the
+        // "weird antialiasing" the user flagged on button icons); every
+        // hand-drawn image must sit on whole pixels.
+        for shapes in [
+            render_shapes(
+                MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
+                egui::Theme::Light,
+            ),
+            render_shapes(GuiState::Checking, egui::Theme::Light),
+        ] {
+            let images: Vec<egui::Rect> = shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Mesh(m) if !m.vertices.is_empty() => Some(m.calc_bounds()),
+                    _ => None,
+                })
+                .collect();
+            assert!(!images.is_empty(), "images must render");
+            for r in &images {
+                assert!(
+                    r.min.x.fract().abs() < 1e-3
+                        && r.min.y.fract().abs() < 1e-3,
+                    "image drawn at fractional position {r:?} — snap it to the pixel grid"
+                );
+            }
+        }
     }
 
     #[test]

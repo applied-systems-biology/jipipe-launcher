@@ -11,6 +11,7 @@
 //! theme changes.
 
 use egui::{Color32, FontId, TextureHandle, TextStyle, Visuals};
+use std::sync::Arc;
 
 /// Brightness of the active JIPipe style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,10 +307,36 @@ pub fn text_styles() -> std::collections::BTreeMap<TextStyle, FontId> {
     ])
 }
 
-/// Apply the given brightness to the context: visuals + text styles.
-/// Idempotent, so it can be re-run whenever the system theme changes.
+/// The UI font: Ubuntu as a variable font whose **default instance is
+/// Regular (400)**. egui bundles only Ubuntu-Light (weight 300), whose
+/// hairline stems smear into gray AA at the JIPipe font sizes — the
+/// "broken antialiasing / hinting" look the user flagged (work item #6,
+/// second correction round). Ubuntu Font Licence — see
+/// `packaging/fonts/README.md`.
+const UI_FONT_TTF: &[u8] = include_bytes!("../packaging/fonts/Ubuntu-VariableFont.ttf");
+
+/// The font definitions for the JIPipe look: regular-weight Ubuntu first,
+/// egui's stock fonts (emoji etc.) kept as fallbacks.
+pub fn font_definitions() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "ubuntu-variable".to_owned(),
+        Arc::new(egui::FontData::from_static(UI_FONT_TTF)),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, "ubuntu-variable".to_owned());
+    fonts
+}
+
+/// Apply the given brightness to the context: visuals + text styles + fonts.
+/// Idempotent, so it can be re-run whenever the system theme changes
+/// (`set_fonts` skips identical definitions, so re-running is cheap).
 pub fn apply(ctx: &egui::Context, brightness: Brightness) {
     ctx.set_visuals(brightness.visuals());
+    ctx.set_fonts(font_definitions());
     ctx.style_mut(|style| {
         style.text_styles = text_styles();
     });
@@ -395,6 +422,27 @@ mod tests {
 
     fn size_of(map: &std::collections::BTreeMap<TextStyle, FontId>, style: TextStyle) -> f32 {
         map.get(&style).expect("text style present").size
+    }
+
+    #[test]
+    fn ui_font_is_regular_weight_ubuntu() {
+        // egui bundles Ubuntu-Light (weight 300): at the JIPipe font sizes its
+        // hairline stems smear into gray — the "broken antialiasing" the user
+        // flagged. The UI must use the bundled Ubuntu variable font whose
+        // default instance is Regular (400).
+        let defs = font_definitions();
+        assert_eq!(
+            defs.families
+                .get(&egui::FontFamily::Proportional)
+                .expect("proportional family")
+                .first(),
+            Some(&"ubuntu-variable".to_owned()),
+            "the regular-weight Ubuntu font must be the primary UI font"
+        );
+        assert!(
+            UI_FONT_TTF.len() > 500_000,
+            "the bundled font file must be present"
+        );
     }
 
     #[test]

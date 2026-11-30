@@ -48,6 +48,18 @@ fn palette_of(ui: &Ui) -> theme::Palette {
     }
 }
 
+/// Snap a rect to whole pixels. Hand-drawn images (`Painter::image`) are
+/// texture-sampled without pixel snapping — at fractional positions LINEAR
+/// filtering smears them (the user-flagged "weird antialiasing"). egui
+/// offers no `Rect::round` in emath 0.31, hence this helper. Snapping min
+/// and max independently preserves integer sizes.
+pub fn pixel_snapped(rect: Rect) -> Rect {
+    Rect::from_min_max(
+        pos2(rect.min.x.round(), rect.min.y.round()),
+        pos2(rect.max.x.round(), rect.max.y.round()),
+    )
+}
+
 /// A JIPipe-styled button with an optional bundled icon.
 ///
 /// Height 26, 12 px horizontal padding, corner radius
@@ -82,6 +94,9 @@ pub fn button(
         width += icon_size + icon_gap;
     }
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), egui::Sense::click());
+    // Fractional galley widths would put the icon/text on subpixels; the
+    // painted button (and everything inside it) sits on the pixel grid.
+    let rect = pixel_snapped(rect);
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
 
     let interact_fill = if response.is_pointer_button_down_on() || response.hovered() {
