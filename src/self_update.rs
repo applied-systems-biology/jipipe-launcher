@@ -1007,6 +1007,7 @@ mod tests {
             version: "6.0.0 (snapshot 123)".to_string(),
             release_date: None,
             launcher_version: version.map(|v| v.to_string()),
+            changelog_url: None,
             downloads: downloads
                 .iter()
                 .enumerate()
