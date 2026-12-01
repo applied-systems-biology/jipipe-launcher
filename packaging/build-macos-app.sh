@@ -38,7 +38,7 @@ cat > "$BUNDLE_DIR/Contents/Info.plist" << PLIST
     <key>CFBundleIdentifier</key>
     <string>org.hkijena.jipipe.launcher</string>
     <key>CFBundleVersion</key>
-    <string>2.1.1</string>
+    <string>2.1.2</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>NSHighResolutionCapable</key>
