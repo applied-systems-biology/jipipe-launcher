@@ -856,6 +856,34 @@ impl LauncherApp {
         }
     }
 
+    /// Re-arm the event-loop wake-ups for time-driven state transitions
+    /// (the update countdown and the auto-launch delay).
+    ///
+    /// This must happen on EVERY pass, not once: a `request_repaint_after`
+    /// made in a pass where egui already owes a delay-0 settle repaint (a
+    /// worker message just woke the loop) is absorbed by egui without
+    /// arming a timer, and the settle pass then clears the pending delay.
+    /// Without a re-arm the loop sleeps with no timer at all, and the
+    /// countdown / auto-launch only progress on the next input event
+    /// (observed as "Launching..." staying on screen until the mouse
+    /// moves).
+    fn arm_timed_wakeups(&self, ctx: &egui::Context) {
+        if let Some(deadline) = self.countdown_deadline {
+            // Second-boundary wake: enough for the countdown label to tick.
+            let frac = deadline.saturating_duration_since(std::time::Instant::now());
+            ctx.request_repaint_after(
+                std::time::Duration::from_nanos(frac.subsec_nanos() as u64)
+                    .max(std::time::Duration::from_millis(1)),
+            );
+        }
+        if let Some(deadline) = self.launch_after {
+            // Wake exactly at the deadline — unlike the countdown label,
+            // the auto-launch must not wait for the next whole second.
+            let frac = deadline.saturating_duration_since(std::time::Instant::now());
+            ctx.request_repaint_after(frac.max(std::time::Duration::from_millis(1)));
+        }
+    }
+
     /// Restart the update-check worker after a failed run.
     fn retry(&mut self, ctx: &egui::Context) {
         self.cancel_flag.store(true, Ordering::Relaxed);
@@ -1125,6 +1153,13 @@ impl eframe::App for LauncherApp {
                         self.config.last_checked = Some(now_iso8601());
                         let _ = self.config.save();
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        // This pass was timer-triggered, so egui owes no
+                        // settle repaint: request one, because the Close
+                        // command is only observed (close_requested) on the
+                        // pass after it is recorded. Without this the window
+                        // stays on "Launching..." until an input event even
+                        // though JIPipe is already starting.
+                        ctx.request_repaint();
                     }
                 }
             }
@@ -1142,15 +1177,10 @@ impl eframe::App for LauncherApp {
 
         let intent = resolve_intent(intent, countdown_fired);
 
-        // Keep the countdown ticking: wake the loop at the next second
-        // boundary so the label counts down without user input.
-        if let Some(deadline) = self.countdown_deadline {
-            let frac = deadline.saturating_duration_since(std::time::Instant::now());
-            ctx.request_repaint_after(
-                std::time::Duration::from_nanos(frac.subsec_nanos() as u64)
-                    .max(std::time::Duration::from_millis(1)),
-            );
-        }
+        // Keep time-driven UI alive: re-arm the countdown and auto-launch
+        // wake-ups every pass (a one-shot delayed repaint is not enough —
+        // see arm_timed_wakeups).
+        self.arm_timed_wakeups(ctx);
 
         match intent {
             UserIntent::Retry => self.retry(ctx),
@@ -2378,6 +2408,67 @@ mod tests {
             n >= 5,
             "each message must wake the event loop again after a pass (wakeups: {} of 5)",
             n
+        );
+    }
+
+    #[test]
+    fn launch_after_rearms_event_loop_wakeup_after_settle_pass() {
+        // Regression for "Launcher says 'Launching...' forever until an
+        // input event": the request_repaint_after(1.5 s) made when
+        // UpToDate arrives lands in a pass where egui already owes a
+        // delay-0 settle repaint (the worker message's wake-up), so egui
+        // absorbs it WITHOUT arming a timer; the settle pass then resets
+        // the pending delay to none. Unless the launch delay is re-armed
+        // every pass, the event loop sleeps with no timer and the
+        // auto-launch only fires on the next input event (mouse move).
+        let ctx = egui::Context::default();
+
+        // Delayed wake-ups (delay > 0) are the ones that give a sleeping
+        // event loop a future timer; delay-0 wake-ups (message wakes,
+        // settle repaints) never keep the loop alive by themselves.
+        let delayed_wakeups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let all_delays =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::time::Duration>::new()));
+        {
+            let delayed_wakeups = delayed_wakeups.clone();
+            let all_delays = all_delays.clone();
+            ctx.set_request_repaint_callback(move |info| {
+                all_delays.lock().unwrap().push(info.delay);
+                if info.delay > std::time::Duration::ZERO {
+                    delayed_wakeups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        }
+
+        let (mut app, tx) = LauncherApp::new_with_channel_for_testing(GuiState::Checking, None);
+
+        // The worker reports up-to-date: poll_messages sets launch_after
+        // and asks for a delayed repaint — inside the settle-race pass.
+        send_progress(&tx, &ctx, ProgressMessage::UpToDate("6.0.0".into()));
+
+        // Model the eframe loop: every delay-0 wake-up a pass produces
+        // (egui's settle repaints, including the one a per-message
+        // request_repaint owes) runs one more pass; when a pass produces
+        // none, the loop goes to sleep armed only with the timer the last
+        // pass requested. The launch delay must survive this drain.
+        for _ in 0..10 {
+            let slice_start = all_delays.lock().unwrap().len();
+            let _ = ctx.run(egui::RawInput::default(), |c| {
+                app.poll_messages(c);
+                app.arm_timed_wakeups(c);
+            });
+            let fired_this_pass = all_delays.lock().unwrap()[slice_start..].to_vec();
+            let settle_promised = fired_this_pass.iter().any(|d| *d == std::time::Duration::ZERO);
+            if !settle_promised {
+                break;
+            }
+        }
+
+        let n = delayed_wakeups.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            n >= 1,
+            "after the settle pass the loop must hold a timer for the \
+             launch delay (delayed wake-ups: {n})"
         );
     }
 
