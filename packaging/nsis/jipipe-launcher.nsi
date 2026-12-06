@@ -6,19 +6,70 @@
 !include "x64.nsh"
 
 ;-------------------------------------------------------------------------------
-; Constants
+; Channel parameters (work item #5)
+;
+; The two launcher products are packaged from this one script; the CI passes
+; the channel via makensis /D defines:
+;
+;   volvox (the successor of the snapshot launcher - it INHERITS the legacy
+;   install layout so an existing install is upgraded in place):
+;     makensis /DAPPNAME="JIPipe Volvox Launcher" /DEXENAME=jipipe-launcher-win64.exe
+;              /DPRODUCTSHORTCUT="JIPipe Volvox" /DIMAGEJSHORTCUT="ImageJ (JIPipe Volvox)"
+;              /DICONFILE=jipipe-volvox.ico /DDISPLAYNAME="JIPipe Volvox Launcher"
+;              /DOUTFILEBASE=jipipe-volvox-launcher-win64-installer
+;              /DREMOVELEGACYSNAPSHOTSHORTCUTS
+;
+;   stable (a new product - its own install dir, registry keys and shortcuts):
+;     makensis /DAPPNAME="JIPipe Stable Launcher" /DEXENAME=jipipe-launcher-stable-win64.exe
+;              /DINSTALLDIRNAME=JIPipeLauncherStable /DREGROOTNAME=JIPipeLauncherStable
+;              /DUNINSTALLID=JIPipeLauncherStable /DPRODUCTSHORTCUT="JIPipe"
+;              /DIMAGEJSHORTCUT="ImageJ (JIPipe)" /DOUTFILEBASE=jipipe-launcher-stable-win64-installer
+;              /DAPPDESCRIPTION="Launcher for stable JIPipe releases"
+;
+; The defaults below reproduce the historical installer exactly.
+!ifndef APPNAME
 !define APPNAME "JIPipe Launcher"
+!endif
+!ifndef APPDESCRIPTION
+!define APPDESCRIPTION "Launcher for JIPipe snapshots"
+!endif
+!ifndef EXENAME
+!define EXENAME "jipipe-launcher-win64.exe"
+!endif
+!ifndef INSTALLDIRNAME
+!define INSTALLDIRNAME "JIPipeLauncher"
+!endif
+!ifndef REGROOTNAME
+!define REGROOTNAME "JIPipeLauncher"
+!endif
+!ifndef UNINSTALLID
+!define UNINSTALLID "JIPipeLauncher"
+!endif
+!ifndef PRODUCTSHORTCUT
+!define PRODUCTSHORTCUT "JIPipe Snapshot"
+!endif
+!ifndef IMAGEJSHORTCUT
+!define IMAGEJSHORTCUT "ImageJ (JIPipe Snapshot)"
+!endif
+!ifndef ICONFILE
+!define ICONFILE "jipipe.ico"
+!endif
+!ifndef OUTFILEBASE
+!define OUTFILEBASE "jipipe-launcher-win64-installer"
+!endif
+
+;-------------------------------------------------------------------------------
+; Constants
 !define APPVERSION "2.1.3"
 !define COMPANYNAME "HKI Jena"
-!define APPDESCRIPTION "Launcher for JIPipe snapshots"
 !define COPYRIGHT "Copyright (c) 2024 HKI Jena"
 
 ;-------------------------------------------------------------------------------
 ; Attributes
 Name "${APPNAME}"
-OutFile "jipipe-launcher-win64-installer.exe"
-InstallDir "$LocalAppData\JIPipeLauncher"
-InstallDirRegKey HKCU "Software\HKIJena\JIPipeLauncher" "InstallLocation"
+OutFile "${OUTFILEBASE}.exe"
+InstallDir "$LocalAppData\${INSTALLDIRNAME}"
+InstallDirRegKey HKCU "Software\HKIJena\${REGROOTNAME}" "InstallLocation"
 RequestExecutionLevel user
 ShowInstDetails show
 
@@ -33,7 +84,7 @@ VIAddVersionKey "FileVersion" "2.1.3.0"
 
 ;-------------------------------------------------------------------------------
 ; Modern UI Appearance
-!define MUI_ICON "icons\jipipe.ico"
+!define MUI_ICON "icons\${ICONFILE}"
 !define MUI_HEADERIMAGE
 !define MUI_HEADERIMAGE_BITMAP "header.bmp"
 !define MUI_WELCOMEFINISHPAGE_BITMAP "wizard.bmp"
@@ -61,61 +112,82 @@ VIAddVersionKey "FileVersion" "2.1.3.0"
 
 ;-------------------------------------------------------------------------------
 ; Installer Sections
-Section "JIPipe Launcher (required)" SecCore
+Section "Launcher (required)" SecCore
     SectionIn RO
     SetOutPath "$INSTDIR"
-    File "jipipe-launcher-win64.exe"
+    File "${EXENAME}"
     CreateDirectory "$INSTDIR\icons"
     SetOutPath "$INSTDIR\icons"
-    File "icons\jipipe.ico"
+    File "icons\${ICONFILE}"
     File "icons\fiji.ico"
     SetOutPath "$INSTDIR"
     WriteUninstaller "$INSTDIR\uninstall.exe"
 
     ; Store install location for upgrade detection
-    WriteRegStr HKCU "Software\HKIJena\JIPipeLauncher" "InstallLocation" "$INSTDIR"
+    WriteRegStr HKCU "Software\HKIJena\${REGROOTNAME}" "InstallLocation" "$INSTDIR"
 
     ; Register in Windows Settings > Apps
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\JIPipeLauncher" "DisplayName" "${APPNAME}"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\JIPipeLauncher" "UninstallString" "$\"$INSTDIR\uninstall.exe$'"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\JIPipeLauncher" "InstallLocation" "$INSTDIR"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\JIPipeLauncher" "DisplayIcon" "$INSTDIR\icons\jipipe.ico"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\JIPipeLauncher" "Publisher" "${COMPANYNAME}"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\JIPipeLauncher" "DisplayVersion" "${APPVERSION}"
-    WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\JIPipeLauncher" "NoModify" 1
-    WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\JIPipeLauncher" "NoRepair" 1
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALLID}" "DisplayName" "${APPNAME}"
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALLID}" "UninstallString" "$\"$INSTDIR\uninstall.exe$'"
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALLID}" "InstallLocation" "$INSTDIR"
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALLID}" "DisplayIcon" "$INSTDIR\icons\${ICONFILE}"
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALLID}" "Publisher" "${COMPANYNAME}"
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALLID}" "DisplayVersion" "${APPVERSION}"
+    WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALLID}" "NoModify" 1
+    WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALLID}" "NoRepair" 1
 SectionEnd
 
 Section "Start Menu shortcuts" SecStartMenu
+    ; The volvox installer replaces the snapshot-era shortcuts of the
+    ; launcher it succeeds.
+    !ifdef REMOVELEGACYSNAPSHOTSHORTCUTS
+        Delete "$SMPROGRAMS\JIPipe\JIPipe Snapshot.lnk"
+        Delete "$SMPROGRAMS\JIPipe\ImageJ (JIPipe Snapshot).lnk"
+        Delete "$SMPROGRAMS\JIPipe\Uninstall JIPipe Launcher.lnk"
+    !endif
     CreateDirectory "$SMPROGRAMS\JIPipe"
-    CreateShortCut "$SMPROGRAMS\JIPipe\JIPipe Snapshot.lnk" "$INSTDIR\jipipe-launcher-win64.exe" "--mode jipipe" "$INSTDIR\icons\jipipe.ico" 0
-    CreateShortCut "$SMPROGRAMS\JIPipe\ImageJ (JIPipe Snapshot).lnk" "$INSTDIR\jipipe-launcher-win64.exe" "--mode imagej" "$INSTDIR\icons\fiji.ico" 0
-    CreateShortCut "$SMPROGRAMS\JIPipe\Uninstall JIPipe Launcher.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\icons\jipipe.ico" 0
+    CreateShortCut "$SMPROGRAMS\JIPipe\${PRODUCTSHORTCUT}.lnk" "$INSTDIR\${EXENAME}" "--mode jipipe" "$INSTDIR\icons\${ICONFILE}" 0
+    CreateShortCut "$SMPROGRAMS\JIPipe\${IMAGEJSHORTCUT}.lnk" "$INSTDIR\${EXENAME}" "--mode imagej" "$INSTDIR\icons\fiji.ico" 0
+    CreateShortCut "$SMPROGRAMS\JIPipe\Uninstall ${APPNAME}.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\icons\${ICONFILE}" 0
 SectionEnd
 
 Section "Desktop shortcuts" SecDesktop
-    CreateShortCut "$DESKTOP\JIPipe Snapshot.lnk" "$INSTDIR\jipipe-launcher-win64.exe" "--mode jipipe" "$INSTDIR\icons\jipipe.ico" 0
-    CreateShortCut "$DESKTOP\ImageJ (JIPipe Snapshot).lnk" "$INSTDIR\jipipe-launcher-win64.exe" "--mode imagej" "$INSTDIR\icons\fiji.ico" 0
+    !ifdef REMOVELEGACYSNAPSHOTSHORTCUTS
+        Delete "$DESKTOP\JIPipe Snapshot.lnk"
+        Delete "$DESKTOP\ImageJ (JIPipe Snapshot).lnk"
+    !endif
+    CreateShortCut "$DESKTOP\${PRODUCTSHORTCUT}.lnk" "$INSTDIR\${EXENAME}" "--mode jipipe" "$INSTDIR\icons\${ICONFILE}" 0
+    CreateShortCut "$DESKTOP\${IMAGEJSHORTCUT}.lnk" "$INSTDIR\${EXENAME}" "--mode imagej" "$INSTDIR\icons\fiji.ico" 0
 SectionEnd
 
 ;-------------------------------------------------------------------------------
 ; Uninstaller Sections
 Section "Uninstall"
-    Delete "$INSTDIR\jipipe-launcher-win64.exe"
     Delete "$INSTDIR\uninstall.exe"
     Delete "$INSTDIR\icons\jipipe.ico"
+    Delete "$INSTDIR\icons\jipipe-volvox.ico"
     Delete "$INSTDIR\icons\fiji.ico"
     RMDir "$INSTDIR\icons"
+    Delete "$INSTDIR\jipipe-launcher-win64.exe"
+    Delete "$INSTDIR\jipipe-launcher-stable-win64.exe"
     RMDir "$INSTDIR"
 
     Delete "$SMPROGRAMS\JIPipe\JIPipe Snapshot.lnk"
     Delete "$SMPROGRAMS\JIPipe\ImageJ (JIPipe Snapshot).lnk"
+    Delete "$SMPROGRAMS\JIPipe\JIPipe Volvox.lnk"
+    Delete "$SMPROGRAMS\JIPipe\ImageJ (JIPipe Volvox).lnk"
     Delete "$SMPROGRAMS\JIPipe\Uninstall JIPipe Launcher.lnk"
+    Delete "$SMPROGRAMS\JIPipe\Uninstall JIPipe Volvox Launcher.lnk"
+    Delete "$SMPROGRAMS\JIPipe\Uninstall JIPipe Stable Launcher.lnk"
     RMDir "$SMPROGRAMS\JIPipe"
 
     Delete "$DESKTOP\JIPipe Snapshot.lnk"
     Delete "$DESKTOP\ImageJ (JIPipe Snapshot).lnk"
+    Delete "$DESKTOP\JIPipe Volvox.lnk"
+    Delete "$DESKTOP\ImageJ (JIPipe Volvox).lnk"
 
     DeleteRegKey HKCU "Software\HKIJena\JIPipeLauncher"
     DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\JIPipeLauncher"
+    DeleteRegKey HKCU "Software\HKIJena\JIPipeLauncherStable"
+    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\JIPipeLauncherStable"
 SectionEnd
