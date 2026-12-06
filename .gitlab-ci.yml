@@ -191,7 +191,19 @@ publish:linux:
     - |
       # Uploads must fail the job loudly: curl exits 0 on a 3xx redirect
       # even with --fail-with-body (work item #10), so the HTTP status is
-      # checked explicitly. Anything but 201 is a failed publication.
+      # checked explicitly and the upload is NEVER followed (-L would walk
+      # into the sign-in page and report success). Every file is then
+      # downloaded back and checksum-compared, the same verification
+      # dist/publish-inputs.sh in jipipe-3 uses after the same failure
+      # mode was observed there.
+      sha256_of() {
+        # sha256sum ships with coreutils (linux runner); macOS has shasum.
+        if command -v sha256sum > /dev/null 2>&1; then
+          sha256sum "$1" | cut -d' ' -f1
+        else
+          shasum -a 256 "$1" | cut -d' ' -f1
+        fi
+      }
       upload_checked() {
         local src="$1" dest="$2" code exit_code
         code=$(curl --silent --show-error \
@@ -209,12 +221,39 @@ publish:linux:
           echo "Upload failed: $src (HTTP $code)"
           exit 1
         fi
+        return 0
+      }
+      verify_uploaded() {
+        local src="$1" dest="$2" code verify_out local_sum remote_sum
+        verify_out="$(mktemp "${TMPDIR:-/tmp}/launcher-publish-verify-XXXXXX")"
+        code=$(curl --silent --show-error --location \
+                 --header "PRIVATE-TOKEN: $PACKAGE_UPLOAD_TOKEN" \
+                 --output "$verify_out" --write-out '%{http_code}' \
+                 "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$PACKAGE_NAME/$VERSION/$dest")
+        if [ "$code" != "200" ]; then
+          echo "Verification download failed: $dest (HTTP $code)"
+          rm -f "$verify_out"
+          exit 1
+        fi
+        local_sum="$(sha256_of "$src")"
+        remote_sum="$(sha256_of "$verify_out")"
+        rm -f "$verify_out"
+        if [ "$local_sum" != "$remote_sum" ]; then
+          echo "Verification mismatch for $dest (local $local_sum, remote $remote_sum)"
+          exit 1
+        fi
+        # An explicit success return: the [ ... ] && { ...; exit 1; }
+        # guards above yield 1 when their condition is false, and the
+        # runner fails the job on any non-zero top-level command.
+        return 0
       }
       for f in jipipe-launcher-stable-linux-x64.tar.gz jipipe-launcher-stable-linux-x64.AppImage jipipe-volvox-launcher-linux-x64.tar.gz jipipe-volvox-launcher-linux-x64.AppImage; do
         echo "Uploading $f ..."
         upload_checked "$f" "$f"
-        sha256sum "$f" | awk '{print $1}' > "$f.sha256"
+        verify_uploaded "$f" "$f"
+        sha256_of "$f" > "$f.sha256"
         upload_checked "$f.sha256" "$f.sha256"
+        verify_uploaded "$f.sha256" "$f.sha256"
       done
     - |
       echo "Verifying uploads ..."
@@ -259,18 +298,33 @@ publish:windows:
     - |
       # Uploads must fail the job loudly: curl exits 0 on a 3xx redirect
       # even with --fail-with-body (work item #10), so the HTTP status is
-      # checked explicitly. Anything but 201 is a failed publication.
+      # checked explicitly and the upload is NEVER followed (-L would walk
+      # into the sign-in page and report success). Every file is then
+      # downloaded back and checksum-compared, the same verification
+      # dist/publish-inputs.sh in jipipe-3 uses after the same failure
+      # mode was observed there.
       function Upload-Checked($src, $dest) {
         $code = curl.exe -s -S --header "PRIVATE-TOKEN: $env:PACKAGE_UPLOAD_TOKEN" --upload-file "$src" --retry 3 --retry-delay 5 --retry-all-errors -o NUL -w '%{http_code}' "$env:CI_API_V4_URL/projects/$env:CI_PROJECT_ID/packages/generic/$env:PACKAGE_NAME/$env:VERSION/$dest"
         if ($LASTEXITCODE -ne 0) { Write-Host "Upload failed: $src (curl exit $LASTEXITCODE)"; exit 1 }
         if ("$code" -ne "201") { Write-Host "Upload failed: $src (HTTP $code)"; exit 1 }
       }
+      function Verify-Uploaded($src, $dest) {
+        $tmp = New-TemporaryFile
+        $code = curl.exe -s -S -L --header "PRIVATE-TOKEN: $env:PACKAGE_UPLOAD_TOKEN" -o "$tmp" -w '%{http_code}' "$env:CI_API_V4_URL/projects/$env:CI_PROJECT_ID/packages/generic/$env:PACKAGE_NAME/$env:VERSION/$dest"
+        if ("$code" -ne "200") { Write-Host "Verification download failed: $dest (HTTP $code)"; Remove-Item "$tmp" -ErrorAction SilentlyContinue; exit 1 }
+        $localSum = (Get-FileHash "$src" -Algorithm SHA256).Hash.ToLower()
+        $remoteSum = (Get-FileHash "$tmp" -Algorithm SHA256).Hash.ToLower()
+        Remove-Item "$tmp" -ErrorAction SilentlyContinue
+        if ($localSum -ne $remoteSum) { Write-Host "Verification mismatch for $dest (local $localSum, remote $remoteSum)"; exit 1 }
+      }
       foreach ($f in @("jipipe-launcher-stable-win64.zip", "jipipe-launcher-stable-win64-installer.exe", "jipipe-volvox-launcher-win64.zip", "jipipe-volvox-launcher-win64-installer.exe")) {
         Write-Host "Uploading $f ..."
         Upload-Checked $f $f
+        Verify-Uploaded $f $f
         $hash = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
         Set-Content -Path "${f}.sha256" -Value $hash -NoNewline
         Upload-Checked "${f}.sha256" "${f}.sha256"
+        Verify-Uploaded "${f}.sha256" "${f}.sha256"
       }
   artifacts:
     paths:
@@ -304,7 +358,19 @@ publish:macos:
     - |
       # Uploads must fail the job loudly: curl exits 0 on a 3xx redirect
       # even with --fail-with-body (work item #10), so the HTTP status is
-      # checked explicitly. Anything but 201 is a failed publication.
+      # checked explicitly and the upload is NEVER followed (-L would walk
+      # into the sign-in page and report success). Every file is then
+      # downloaded back and checksum-compared, the same verification
+      # dist/publish-inputs.sh in jipipe-3 uses after the same failure
+      # mode was observed there.
+      sha256_of() {
+        # sha256sum ships with coreutils (linux runner); macOS has shasum.
+        if command -v sha256sum > /dev/null 2>&1; then
+          sha256sum "$1" | cut -d' ' -f1
+        else
+          shasum -a 256 "$1" | cut -d' ' -f1
+        fi
+      }
       upload_checked() {
         local src="$1" dest="$2" code exit_code
         code=$(curl --silent --show-error \
@@ -322,12 +388,39 @@ publish:macos:
           echo "Upload failed: $src (HTTP $code)"
           exit 1
         fi
+        return 0
+      }
+      verify_uploaded() {
+        local src="$1" dest="$2" code verify_out local_sum remote_sum
+        verify_out="$(mktemp "${TMPDIR:-/tmp}/launcher-publish-verify-XXXXXX")"
+        code=$(curl --silent --show-error --location \
+                 --header "PRIVATE-TOKEN: $PACKAGE_UPLOAD_TOKEN" \
+                 --output "$verify_out" --write-out '%{http_code}' \
+                 "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$PACKAGE_NAME/$VERSION/$dest")
+        if [ "$code" != "200" ]; then
+          echo "Verification download failed: $dest (HTTP $code)"
+          rm -f "$verify_out"
+          exit 1
+        fi
+        local_sum="$(sha256_of "$src")"
+        remote_sum="$(sha256_of "$verify_out")"
+        rm -f "$verify_out"
+        if [ "$local_sum" != "$remote_sum" ]; then
+          echo "Verification mismatch for $dest (local $local_sum, remote $remote_sum)"
+          exit 1
+        fi
+        # An explicit success return: the [ ... ] && { ...; exit 1; }
+        # guards above yield 1 when their condition is false, and the
+        # runner fails the job on any non-zero top-level command.
+        return 0
       }
       for f in jipipe-launcher-stable-macos.zip jipipe-volvox-launcher-macos.zip; do
         echo "Uploading $f ..."
         upload_checked "$f" "$f"
-        shasum -a 256 "$f" | awk '{print $1}' > "$f.sha256"
+        verify_uploaded "$f" "$f"
+        sha256_of "$f" > "$f.sha256"
         upload_checked "$f.sha256" "$f.sha256"
+        verify_uploaded "$f.sha256" "$f.sha256"
       done
   artifacts:
     paths:
