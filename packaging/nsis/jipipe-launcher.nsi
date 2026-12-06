@@ -162,32 +162,33 @@ SectionEnd
 
 ;-------------------------------------------------------------------------------
 ; Uninstaller Sections
+;
+; Removes ONLY this product's files, shortcuts and registry keys - the two
+; products must not touch each other (work item #5, side-by-side install).
+; The volvox uninstaller additionally removes the snapshot-era shortcuts of
+; the launcher it succeeds (they point at the same legacy install).
 Section "Uninstall"
     Delete "$INSTDIR\uninstall.exe"
-    Delete "$INSTDIR\icons\jipipe.ico"
-    Delete "$INSTDIR\icons\jipipe-volvox.ico"
+    Delete "$INSTDIR\icons\${ICONFILE}"
     Delete "$INSTDIR\icons\fiji.ico"
     RMDir "$INSTDIR\icons"
-    Delete "$INSTDIR\jipipe-launcher-win64.exe"
-    Delete "$INSTDIR\jipipe-launcher-stable-win64.exe"
+    Delete "$INSTDIR\${EXENAME}"
     RMDir "$INSTDIR"
 
-    Delete "$SMPROGRAMS\JIPipe\JIPipe Snapshot.lnk"
-    Delete "$SMPROGRAMS\JIPipe\ImageJ (JIPipe Snapshot).lnk"
-    Delete "$SMPROGRAMS\JIPipe\JIPipe Volvox.lnk"
-    Delete "$SMPROGRAMS\JIPipe\ImageJ (JIPipe Volvox).lnk"
-    Delete "$SMPROGRAMS\JIPipe\Uninstall JIPipe Launcher.lnk"
-    Delete "$SMPROGRAMS\JIPipe\Uninstall JIPipe Volvox Launcher.lnk"
-    Delete "$SMPROGRAMS\JIPipe\Uninstall JIPipe Stable Launcher.lnk"
-    RMDir "$SMPROGRAMS\JIPipe"
+    Delete "$SMPROGRAMS\JIPipe\${PRODUCTSHORTCUT}.lnk"
+    Delete "$SMPROGRAMS\JIPipe\${IMAGEJSHORTCUT}.lnk"
+    Delete "$SMPROGRAMS\JIPipe\Uninstall ${APPNAME}.lnk"
+    Delete "$DESKTOP\${PRODUCTSHORTCUT}.lnk"
+    Delete "$DESKTOP\${IMAGEJSHORTCUT}.lnk"
 
-    Delete "$DESKTOP\JIPipe Snapshot.lnk"
-    Delete "$DESKTOP\ImageJ (JIPipe Snapshot).lnk"
-    Delete "$DESKTOP\JIPipe Volvox.lnk"
-    Delete "$DESKTOP\ImageJ (JIPipe Volvox).lnk"
+    !ifdef REMOVELEGACYSNAPSHOTSHORTCUTS
+        Delete "$SMPROGRAMS\JIPipe\JIPipe Snapshot.lnk"
+        Delete "$SMPROGRAMS\JIPipe\ImageJ (JIPipe Snapshot).lnk"
+        Delete "$SMPROGRAMS\JIPipe\Uninstall JIPipe Launcher.lnk"
+        Delete "$DESKTOP\JIPipe Snapshot.lnk"
+        Delete "$DESKTOP\ImageJ (JIPipe Snapshot).lnk"
+    !endif
 
-    DeleteRegKey HKCU "Software\HKIJena\JIPipeLauncher"
-    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\JIPipeLauncher"
-    DeleteRegKey HKCU "Software\HKIJena\JIPipeLauncherStable"
-    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\JIPipeLauncherStable"
+    DeleteRegKey HKCU "Software\HKIJena\${REGROOTNAME}"
+    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALLID}"
 SectionEnd

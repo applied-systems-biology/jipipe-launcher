@@ -23,22 +23,33 @@ else
     exit 1
 fi
 
+# The name the binary carries inside the AppImage (referenced by the
+# AppRun and the desktop file's Exec=).
+INNER="${BINARY%-linux-x64}"
+
 APPDIR="jipipe-launcher.AppDir"
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/bin"
 mkdir -p "$APPDIR/usr/share/applications"
 
-cp "$BINARY" "$APPDIR/usr/bin/${BINARY%-linux-x64}"
-chmod +x "$APPDIR/usr/bin/${BINARY%-linux-x64}"
+cp "$BINARY" "$APPDIR/usr/bin/$INNER"
+chmod +x "$APPDIR/usr/bin/$INNER"
 
-cp packaging/appimage/AppRun "$APPDIR/AppRun"
+# The AppRun execs THIS channel's binary (a static script cannot know
+# the channel, so it is generated here).
+cat > "$APPDIR/AppRun" << EOF
+#!/bin/bash
+HERE="\$(dirname "\$(readlink -f "\$0")")"
+exec "\$HERE/usr/bin/$INNER" "\$@"
+EOF
 chmod +x "$APPDIR/AppRun"
 
 cp "packaging/appimage/$DESKTOP" "$APPDIR/jipipe-launcher.desktop"
 
 mkdir -p "$APPDIR/usr/share/icons/hicolor/256x256/apps"
 cp "packaging/appimage/$ICON" "$APPDIR/usr/share/icons/hicolor/256x256/apps/$ICON"
-cp "packaging/appimage/$ICON" "$APPDIR/jipipe-launcher.png"
+# The desktop file's Icon=$ICON resolves against the AppDir root too.
+cp "packaging/appimage/$ICON" "$APPDIR/$ICON"
 
 # appimagetool is baked into the CI base image; the download below is the
 # fallback for local runs outside CI.

@@ -17,9 +17,13 @@ See the LICENSE file provided with the code for the full license.
 
 ## Overview
 
-The JIPipe Launcher is a native desktop application written in Rust that:
+The JIPipe Launcher is a native desktop application written in Rust that
+ships as two channel products (work item #5): **JIPipe** (stable channel)
+and **JIPipe Volvox** (rolling channel). Both are built from this crate with
+the channel fixed at compile time; each product:
 
-1. Queries the JIPipe CMS website REST API for the latest snapshot version
+1. Queries the JIPipe CMS website REST API for its channel's latest version
+   (`/api/channels/stable/latest` / `/api/channels/volvox/latest`)
 2. Asks before updating: when a newer JIPipe version is available (and one is
    already installed), it shows an update prompt with the current and available
    versions, a changelog link (when the CMS provides one), and an
@@ -74,11 +78,14 @@ nothing; do not put code there.
 
 ## Configuration
 
-The launcher stores its configuration at:
+The launcher stores its configuration at (channel-scoped, work item #5):
 
-- **Windows:** `%APPDATA%\JIPipeLauncher\settings.json`
-- **Linux:** `~/.local/share/JIPipeLauncher/settings.json`
-- **macOS:** `~/Library/Application Support/JIPipeLauncher/settings.json`
+- **JIPipe Volvox:** `%APPDATA%\JIPipeLauncher\settings.json` (Windows),
+  `~/.local/share/JIPipeLauncher/settings.json` (Linux),
+  `~/Library/Application Support/JIPipeLauncher/settings.json` (macOS) -
+  the legacy directory, inherited from the snapshot launcher
+- **JIPipe (stable):** the same locations under
+  `JIPipeLauncherStable`
 
 ## CI/CD
 
@@ -87,9 +94,9 @@ the GitLab generic package registry.
 
 ### Pipeline stages
 
-1. **build** — `cargo build --release --features stable` and `cargo build --release --features volvox` on Linux (Docker), Windows, and macOS runners
-2. **package** — Create platform archives per channel (tar.gz, zip, AppImage, NSIS installer, macOS app bundle)
-3. **publish** — Upload all packages to the GitLab generic package registry
+1. **build**: `cargo build --release --features stable` and `cargo build --release --features volvox` on Linux (Docker), Windows, and macOS runners
+2. **package**: create platform archives per channel (tar.gz, zip, AppImage, NSIS installer, macOS app bundle)
+3. **publish**: upload all packages to the GitLab generic package registry
 
 Build jobs run on every push. Package and publish jobs run only on `master` and tags.
 

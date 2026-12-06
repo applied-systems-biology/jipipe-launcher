@@ -248,9 +248,11 @@ publish:windows:
         Write-Host "Uploading $f ..."
         $url = "$env:CI_API_V4_URL/projects/$env:CI_PROJECT_ID/packages/generic/$env:PACKAGE_NAME/$VERSION/$f"
         curl.exe --header "PRIVATE-TOKEN: $env:PACKAGE_UPLOAD_TOKEN" --upload-file "$f" --retry 3 --retry-delay 5 --retry-all-errors $url --fail-with-body
+        if ($LASTEXITCODE -ne 0) { Write-Host "Upload failed: $f (curl exit $LASTEXITCODE)"; exit 1 }
         $hash = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
         Set-Content -Path "${f}.sha256" -Value $hash -NoNewline
         curl.exe --header "PRIVATE-TOKEN: $env:PACKAGE_UPLOAD_TOKEN" --upload-file "${f}.sha256" --retry 3 --retry-delay 5 --retry-all-errors "${url}.sha256" --fail-with-body
+        if ($LASTEXITCODE -ne 0) { Write-Host "Checksum upload failed: $f.sha256 (curl exit $LASTEXITCODE)"; exit 1 }
       }
   artifacts:
     paths:

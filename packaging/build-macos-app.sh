@@ -14,12 +14,17 @@ CHANNEL="${1:?usage: build-macos-app.sh <stable|volvox>}"
 if [ "$CHANNEL" = "stable" ]; then
     APP_NAME="JIPipe Stable Launcher"
     BUNDLE_ID="org.hkijena.jipipe.launcher.stable"
+    # The CI artifact this script consumes...
+    INPUT="jipipe-launcher-stable-macos"
+    # ...and the executable name INSIDE the bundle (differs from the
+    # artifact name for the volvox channel).
     EXE="jipipe-launcher-stable"
     PRODUCT_LABEL="JIPipe"
     OUT="jipipe-launcher-stable-macos.zip"
 elif [ "$CHANNEL" = "volvox" ]; then
     APP_NAME="JIPipe Launcher"
     BUNDLE_ID="org.hkijena.jipipe.launcher"
+    INPUT="jipipe-volvox-launcher-macos"
     EXE="jipipe-launcher"
     PRODUCT_LABEL="JIPipe Volvox"
     OUT="jipipe-volvox-launcher-macos.zip"
@@ -36,7 +41,7 @@ rm -rf "$BUNDLE_DIR"
 mkdir -p "$BUNDLE_DIR/Contents/MacOS"
 mkdir -p "$BUNDLE_DIR/Contents/Resources"
 
-cp "${EXE}-macos" "$BUNDLE_DIR/Contents/MacOS/${EXE}"
+cp "${INPUT}" "$BUNDLE_DIR/Contents/MacOS/${EXE}"
 chmod +x "$BUNDLE_DIR/Contents/MacOS/${EXE}"
 
 # Create mode helper scripts
