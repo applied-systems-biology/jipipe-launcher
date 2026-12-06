@@ -27,6 +27,11 @@ pub struct Config {
     /// configs written before this flag keep today's auto-update behavior.
     #[serde(default = "default_auto_update")]
     pub auto_update: bool,
+    /// Release versions the user chose to skip ("Skip this version" in the
+    /// update prompt): the prompt never re-appears for them. Absent key →
+    /// empty, so configs written before this field keep working.
+    #[serde(default)]
+    pub skipped_versions: Vec<String>,
 }
 
 fn default_auto_update() -> bool {
@@ -46,6 +51,7 @@ impl Default for Config {
             last_checked: None,
             pending_launcher_update: None,
             auto_update: default_auto_update(),
+            skipped_versions: Vec::new(),
         }
     }
 }
@@ -107,6 +113,22 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skipped_versions_default_empty_for_old_configs() {
+        // Files written before the skip feature have no such key.
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert!(config.skipped_versions.is_empty());
+    }
+
+    #[test]
+    fn skipped_versions_round_trip() {
+        let mut config = Config::default();
+        config.skipped_versions = vec!["2.2.0".to_string(), "2.3.0".to_string()];
+        let json = serde_json::to_string(&config).unwrap();
+        let reloaded: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(reloaded.skipped_versions, vec!["2.2.0", "2.3.0"]);
+    }
 
     #[test]
     fn config_without_auto_update_key_defaults_to_true() {
