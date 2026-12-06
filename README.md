@@ -26,8 +26,10 @@ the channel fixed at compile time; each product:
    (`/api/channels/stable/latest` / `/api/channels/volvox/latest`)
 2. Asks before updating: when a newer JIPipe version is available (and one is
    already installed), it shows an update prompt with the current and available
-   versions, a changelog link (when the CMS provides one), and an
-   "Automatically update JIPipe" checkbox. With auto-update on (the default),
+   versions, a changelog link (when the CMS provides one), an
+   "Automatically update JIPipe" checkbox, and a Skip button that remembers
+   the offered version (the prompt never re-appears for it; a newer version
+   prompts again). With auto-update on (the default),
    the update starts after a 5-second countdown that can be cancelled;
    unchecking the box disables the countdown until the update is started
    manually. The very first install (nothing installed yet) runs without the
@@ -42,8 +44,8 @@ The UI follows JIPipe's desktop design language (light/dark, following the
 system theme).
 
 The launcher operates in two modes:
-- **JIPipe mode** (default): Launches JIPipe
-- **ImageJ mode**: Launches ImageJ/Fiji
+- **JIPipe mode** (default): launches JIPipe (with this product's channel display mode)
+- **ImageJ mode**: launches ImageJ/Fiji
 
 Mode is determined by the binary name or the `--mode jipipe|imagej` command-line flag.
 

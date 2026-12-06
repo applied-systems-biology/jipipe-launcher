@@ -20,6 +20,7 @@ if [ "$CHANNEL" = "stable" ]; then
     # artifact name for the volvox channel).
     EXE="jipipe-launcher-stable"
     PRODUCT_LABEL="JIPipe"
+    ICON="jipipe-launcher-stable.icns"
     OUT="jipipe-launcher-stable-macos.zip"
 elif [ "$CHANNEL" = "volvox" ]; then
     APP_NAME="JIPipe Launcher"
@@ -27,6 +28,7 @@ elif [ "$CHANNEL" = "volvox" ]; then
     INPUT="jipipe-volvox-launcher-macos"
     EXE="jipipe-launcher"
     PRODUCT_LABEL="JIPipe Volvox"
+    ICON="jipipe-volvox-launcher.icns"
     OUT="jipipe-volvox-launcher-macos.zip"
 else
     echo "Unknown channel: $CHANNEL (expected stable or volvox)" >&2
@@ -43,6 +45,9 @@ mkdir -p "$BUNDLE_DIR/Contents/Resources"
 
 cp "${INPUT}" "$BUNDLE_DIR/Contents/MacOS/${EXE}"
 chmod +x "$BUNDLE_DIR/Contents/MacOS/${EXE}"
+
+# The bundle icon (Finder/Dock): the channel product's mark.
+cp "packaging/macos/${ICON}" "$BUNDLE_DIR/Contents/Resources/${ICON}"
 
 # Create mode helper scripts
 cat > "$BUNDLE_DIR/Contents/MacOS/${PRODUCT_LABEL}" << EOF
@@ -74,6 +79,8 @@ cat > "$BUNDLE_DIR/Contents/Info.plist" << PLIST
     <string>${APPVERSION}</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
+    <key>CFBundleIconFile</key>
+    <string>${ICON%.icns}</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>
