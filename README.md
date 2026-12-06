@@ -82,13 +82,13 @@ The launcher stores its configuration at:
 
 ## CI/CD
 
-GitLab CI builds platform-specific packages and publishes them to the GitLab
-generic package registry.
+GitLab CI builds both channel products (work item #5) and publishes them to
+the GitLab generic package registry.
 
 ### Pipeline stages
 
-1. **build** — `cargo build --release` on Linux (Docker), Windows, and macOS runners
-2. **package** — Create platform archives (tar.gz, zip, AppImage, NSIS installer, macOS app bundle)
+1. **build** — `cargo build --release --features stable` and `cargo build --release --features volvox` on Linux (Docker), Windows, and macOS runners
+2. **package** — Create platform archives per channel (tar.gz, zip, AppImage, NSIS installer, macOS app bundle)
 3. **publish** — Upload all packages to the GitLab generic package registry
 
 Build jobs run on every push. Package and publish jobs run only on `master` and tags.
@@ -97,13 +97,21 @@ Build jobs run on every push. Package and publish jobs run only on `master` and 
 
 Packages are published under the package name `jipipe-launcher` in the GitLab
 generic package registry. The version is `snapshot{IID}` for master pushes, or
-the tag name for tag pushes.
+the tag name for tag pushes. One release carries BOTH channels' flavors:
 
-| Platform | Files |
-|----------|-------|
-| Linux | `jipipe-launcher-linux-x64.tar.gz`, `jipipe-launcher-linux-x64.AppImage` |
-| Windows | `jipipe-launcher-win64.zip`, `jipipe-launcher-win64-installer.exe` |
-| macOS | `jipipe-launcher-macos.zip` |
+| Channel | Platform | Files |
+|---------|----------|-------|
+| stable | Linux | `jipipe-launcher-stable-linux-x64.tar.gz`, `jipipe-launcher-stable-linux-x64.AppImage` |
+| stable | Windows | `jipipe-launcher-stable-win64.zip`, `jipipe-launcher-stable-win64-installer.exe` |
+| stable | macOS | `jipipe-launcher-stable-macos.zip` |
+| volvox | Linux | `jipipe-volvox-launcher-linux-x64.tar.gz`, `jipipe-volvox-launcher-linux-x64.AppImage` |
+| volvox | Windows | `jipipe-volvox-launcher-win64.zip`, `jipipe-volvox-launcher-win64-installer.exe` |
+| volvox | macOS | `jipipe-volvox-launcher-macos.zip` |
+
+The volvox product installs under the legacy layout (install dir
+`JIPipeLauncher`, exe `jipipe-launcher-win64.exe`), so its installer upgrades
+an existing snapshot-launcher install in place; the stable product installs
+under `JIPipeLauncherStable`. Both can coexist on one machine.
 
 ### Required CI/CD variables
 

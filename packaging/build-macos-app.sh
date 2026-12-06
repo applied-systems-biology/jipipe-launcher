@@ -28,7 +28,7 @@ else
     exit 1
 fi
 
-APPVERSION="2.1.3"
+APPVERSION="2.2.0"
 
 BUNDLE_DIR="${APP_NAME}.app"
 

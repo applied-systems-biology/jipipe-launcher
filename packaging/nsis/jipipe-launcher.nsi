@@ -60,7 +60,7 @@
 
 ;-------------------------------------------------------------------------------
 ; Constants
-!define APPVERSION "2.1.3"
+!define APPVERSION "2.2.0"
 !define COMPANYNAME "HKI Jena"
 !define COPYRIGHT "Copyright (c) 2024 HKI Jena"
 
@@ -75,12 +75,12 @@ ShowInstDetails show
 
 ;-------------------------------------------------------------------------------
 ; Version Info
-VIProductVersion "2.1.3.0"
+VIProductVersion "2.2.0.0"
 VIAddVersionKey "ProductName" "${APPNAME}"
 VIAddVersionKey "ProductVersion" "${APPVERSION}"
 VIAddVersionKey "FileDescription" "${APPDESCRIPTION}"
 VIAddVersionKey "LegalCopyright" "${COPYRIGHT}"
-VIAddVersionKey "FileVersion" "2.1.3.0"
+VIAddVersionKey "FileVersion" "2.2.0.0"
 
 ;-------------------------------------------------------------------------------
 ; Modern UI Appearance
