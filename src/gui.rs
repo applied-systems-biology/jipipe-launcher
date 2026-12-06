@@ -1,4 +1,5 @@
 use crate::api;
+use crate::channel;
 use crate::config::{self, Config};
 use crate::download::{self, DownloadProgress};
 use crate::instance;
@@ -8,7 +9,7 @@ use crate::self_update;
 use crate::theme;
 use crate::widgets;
 use egui::{pos2, Color32, Rect, TextureHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -155,8 +156,11 @@ impl MockupState {
             Self::Offline => GuiState::OfflineMode(version.to_string()),
             Self::UpToDate => GuiState::UpToDate(version.to_string()),
             Self::Error => GuiState::Error(
-                "Cannot connect to server (connection refused). No JIPipe snapshot is installed.\n\nPlease check your internet connection and try again."
-                    .to_string(),
+                format!(
+                    "Cannot connect to server (connection refused). No {} installation found.\n\nPlease check your internet connection and try again.",
+                    channel::PRODUCT_NAME
+                )
+                .to_string(),
             ),
             Self::UpdatingLauncher => GuiState::UpdatingLauncher {
                 version: version.to_string(),
@@ -404,7 +408,10 @@ impl LauncherApp {
 
         match state {
                 GuiState::Checking => {
-                    ui.heading("Checking for latest snapshot...");
+                    ui.heading(format!(
+                        "Checking for the latest {} build...",
+                        channel::PRODUCT_NAME
+                    ));
                     ui.add_space(10.0);
                     ui.spinner();
                     UserIntent::None
@@ -417,7 +424,7 @@ impl LauncherApp {
                 } => {
                     // Image-3 layout: heading + transfer stats centered, the
                     // progress bar pinned to the bottom next to Cancel.
-                    ui.heading(format!("Downloading JIPipe {}", version));
+                    ui.heading(format!("Downloading {} {}", channel::PRODUCT_NAME, version));
                     ui.add_space(12.0);
                     if *total > 0 {
                         let frac = (*downloaded as f32 / *total as f32).clamp(0.0, 1.0);
@@ -483,14 +490,14 @@ impl LauncherApp {
                     UserIntent::None
                 }
                 GuiState::Extracting(version) => {
-                    ui.heading(format!("Installing JIPipe {}...", version));
+                    ui.heading(format!("Installing {} {}...", channel::PRODUCT_NAME, version));
                     ui.add_space(12.0);
                     // Indeterminate: the extractor reports no progress.
                     self.progress_bar_bottom(ui, brightness, Some(0.5), true);
                     UserIntent::None
                 }
                 GuiState::Launching(version) => {
-                    ui.heading(format!("Launching JIPipe {}...", version));
+                    ui.heading(format!("Launching {} {}...", channel::PRODUCT_NAME, version));
                     UserIntent::None
                 }
                 GuiState::OfflineMode(version) => {
@@ -500,7 +507,7 @@ impl LauncherApp {
                     UserIntent::None
                 }
                 GuiState::UpToDate(version) => {
-                    ui.heading(format!("JIPipe {} is up to date.", version));
+                    ui.heading(format!("{} {} is up to date.", channel::PRODUCT_NAME, version));
                     ui.add_space(10.0);
                     ui.label("Launching...");
                     UserIntent::None
@@ -691,7 +698,7 @@ impl LauncherApp {
             Self::prompt_info_row(
                 ui,
                 widgets::Icon::Info,
-                &format!("The current version is {} {}", theme::PRODUCT_NAME, current),
+                &format!("The current version is {} {}", channel::PRODUCT_NAME, current),
                 row_icons,
             );
             ui.add_space(6.0);
@@ -700,7 +707,7 @@ impl LauncherApp {
                 widgets::Icon::DownloadCircle,
                 &format!(
                     "You can update to {} {}",
-                    theme::PRODUCT_NAME, snapshot.version
+                    channel::PRODUCT_NAME, snapshot.version
                 ),
                 row_icons,
             );
@@ -730,7 +737,7 @@ impl LauncherApp {
             ui.add_space(10.0);
 
             let mut checked = self.config.auto_update;
-            let checkbox_label = format!("Automatically update {}", theme::PRODUCT_NAME);
+            let checkbox_label = format!("Automatically update {}", channel::PRODUCT_NAME);
             let response = widgets::checkbox(ui, &mut checked, &checkbox_label);
             if response.changed() {
                 self.config.auto_update = checked;
@@ -1205,6 +1212,14 @@ impl eframe::App for LauncherApp {
                 }
             }
             UserIntent::SkipUpdate => {
+                // Remember the skipped version: the prompt never re-appears
+                // for it (work item #5), then launch the installed version.
+                if let Some(snapshot) = self.pending_snapshot.clone() {
+                    if !self.config.skipped_versions.contains(&snapshot.version) {
+                        self.config.skipped_versions.push(snapshot.version);
+                        self.save_config();
+                    }
+                }
                 // Launch the installed version without updating.
                 if self.skip_update_in(&instance::get_instance_dir()) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1490,37 +1505,37 @@ fn spawn_worker(
                 });
 
                 let instance_installed = instance::is_instance_installed();
-                let needs_update = version_differs(
-                    config.installed_version.as_deref(),
-                    &snapshot.version,
-                );
-
-                if should_prompt_update(
+                match decide_after_check(
                     config.installed_version.as_deref(),
                     &snapshot.version,
                     instance_installed,
+                    &config.skipped_versions,
                 ) {
-                    // Update available and an instance exists: hand the
-                    // decision to the update prompt and stop. The GUI starts
-                    // the download phase (spawn_download_worker) on demand.
-                    send_progress(
-                        &tx,
-                        &ctx,
-                        ProgressMessage::UpdateAvailable {
-                            snapshot,
-                            current: config.installed_version.clone().unwrap_or_default(),
-                        },
-                    );
-                    return;
+                    AfterCheck::UpToDate(shown) => {
+                        send_progress(&tx, &ctx, ProgressMessage::UpToDate(shown));
+                        return;
+                    }
+                    AfterCheck::Prompt => {
+                        // Update available and an instance exists: hand the
+                        // decision to the update prompt and stop. The GUI
+                        // starts the download phase (spawn_download_worker)
+                        // on demand.
+                        send_progress(
+                            &tx,
+                            &ctx,
+                            ProgressMessage::UpdateAvailable {
+                                snapshot,
+                                current: config.installed_version.clone().unwrap_or_default(),
+                            },
+                        );
+                        return;
+                    }
+                    AfterCheck::Install => {
+                        // First run (nothing installed yet): install without
+                        // asking.
+                        download_worker_body(&tx, &ctx, &snapshot, &cancel_flag);
+                    }
                 }
-
-                if !needs_update && instance_installed {
-                    send_progress(&tx, &ctx, ProgressMessage::UpToDate(snapshot.version));
-                    return;
-                }
-
-                // First run (nothing installed yet): install without asking.
-                download_worker_body(&tx, &ctx, &snapshot, &cancel_flag);
             }
             Err(api_err) => {
                 if instance::is_instance_installed() {
@@ -1533,14 +1548,32 @@ fn spawn_worker(
                         &tx,
                         &ctx,
                         ProgressMessage::Error(format!(
-                            "Cannot connect to server ({}). No JIPipe snapshot is installed.\n\nPlease check your internet connection and try again.",
-                            api_err
+                            "Cannot connect to server ({}). No {} installation found.\n\nPlease check your internet connection and try again.",
+                            api_err,
+                            channel::PRODUCT_NAME
                         )),
                     );
                 }
             }
         }
     });
+}
+
+/// The temp file the JIPipe archive downloads into. Channel-scoped (the
+/// data dir name) so the two launcher products downloading in parallel
+/// never write the same file, and version-scoped so repeat downloads of
+/// different versions never collide.
+fn archive_download_path(version: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "{}-{}.{}",
+        channel::DATA_DIR_NAME,
+        version.replace(' ', "-"),
+        if cfg!(target_os = "linux") {
+            "tar.gz"
+        } else {
+            "zip"
+        }
+    ))
 }
 
 /// True when the fetched version differs from the installed one (a missing
@@ -1551,10 +1584,57 @@ fn version_differs(installed: Option<&str>, latest: &str) -> bool {
 }
 
 /// True when the launcher must ask the user before updating: the fetched
-/// version differs from the installed one **and** an instance is actually
-/// installed (a first run auto-installs without a prompt).
-fn should_prompt_update(installed: Option<&str>, latest: &str, instance_installed: bool) -> bool {
-    version_differs(installed, latest) && instance_installed
+/// version differs from the installed one, an instance is actually
+/// installed (a first run auto-installs without a prompt), and the fetched
+/// version was not skipped by the user earlier (a skipped version never
+/// re-prompts).
+fn should_prompt_update(
+    installed: Option<&str>,
+    latest: &str,
+    instance_installed: bool,
+    skipped: &[String],
+) -> bool {
+    version_differs(installed, latest)
+        && instance_installed
+        && !skipped.iter().any(|v| v == latest)
+}
+
+/// What the check worker does with the fetched release after the launcher
+/// self-update block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AfterCheck {
+    /// Hand the decision to the update prompt.
+    Prompt,
+    /// Nothing to do: launch/keep the installed version. Carries the
+    /// version the UI reports (the INSTALLED one when the offered version
+    /// was skipped - never advertise a version the user declined).
+    UpToDate(String),
+    /// First run (nothing installed): install without asking.
+    Install,
+}
+
+/// The single post-check decision rule. A skipped version with an
+/// installed instance is UpToDate (the installed version): it must not
+/// re-prompt and must never silently install.
+fn decide_after_check(
+    installed: Option<&str>,
+    latest: &str,
+    instance_installed: bool,
+    skipped: &[String],
+) -> AfterCheck {
+    let skipped_latest = skipped.iter().any(|v| v == latest);
+    if instance_installed && (skipped_latest || !version_differs(installed, latest)) {
+        let shown = if skipped_latest {
+            installed.unwrap_or(latest).to_string()
+        } else {
+            latest.to_string()
+        };
+        return AfterCheck::UpToDate(shown);
+    }
+    if should_prompt_update(installed, latest, instance_installed, skipped) {
+        return AfterCheck::Prompt;
+    }
+    AfterCheck::Install
 }
 
 /// The JIPipe download → extract → install phase, as a worker-thread body.
@@ -1582,15 +1662,7 @@ fn download_worker_body(
     };
 
     send_progress(tx, ctx, ProgressMessage::Downloading(snapshot.version.clone()));
-    let archive_path = std::env::temp_dir().join(format!(
-        "jipipe-snapshot-{}.{}",
-        snapshot.version.replace(' ', "-"),
-        if cfg!(target_os = "linux") {
-            "tar.gz"
-        } else {
-            "zip"
-        }
-    ));
+    let archive_path = archive_download_path(&snapshot.version);
 
     match download::download_with_mirror(
         &download_info,
@@ -1754,17 +1826,18 @@ mod tests {
             MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
             egui::Theme::Light,
         );
-        for needle in [
-            "A new update is available",
-            "The current version is JIPipe",
-            "You can update to JIPipe",
-            "Automatically update JIPipe",
-            "Update (5s)",
-            "Skip",
-            "Cancel",
-        ] {
+        let needles: Vec<String> = vec![
+            "A new update is available".to_string(),
+            format!("The current version is {}", channel::PRODUCT_NAME),
+            format!("You can update to {}", channel::PRODUCT_NAME),
+            format!("Automatically update {}", channel::PRODUCT_NAME),
+            "Update (5s)".to_string(),
+            "Skip".to_string(),
+            "Cancel".to_string(),
+        ];
+        for needle in &needles {
             assert!(
-                all_text(&shapes).iter().any(|t| t.contains(needle)),
+                all_text(&shapes).iter().any(|t| t.contains(needle.as_str())),
                 "missing: {needle} in {:?}",
                 all_text(&shapes)
             );
@@ -1877,26 +1950,96 @@ mod tests {
     }
 
     #[test]
+    fn archive_download_path_is_channel_scoped() {
+        let path = archive_download_path("6.1.2402");
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(
+            name.starts_with(channel::DATA_DIR_NAME),
+            "the download temp file must carry the channel name: {name}"
+        );
+        assert!(name.contains("6.1.2402"));
+        let other = archive_download_path("6.1.2403");
+        assert_ne!(path, other, "different versions never collide");
+    }
+
+    #[test]
     fn should_prompt_update_truth_table() {
+        let no_skips: Vec<String> = Vec::new();
         assert!(should_prompt_update(
             Some("6.0.0 (snapshot 1)"),
             "6.0.0 (snapshot 2)",
-            true
+            true,
+            &no_skips
         ));
         // Up to date:
         assert!(!should_prompt_update(
             Some("6.0.0 (snapshot 2)"),
             "6.0.0 (snapshot 2)",
-            true
+            true,
+            &no_skips
         ));
         // First run: auto-install, no prompt:
-        assert!(!should_prompt_update(None, "6.0.0 (snapshot 2)", false));
+        assert!(!should_prompt_update(None, "6.0.0 (snapshot 2)", false, &no_skips));
         // Config version set but instance dir gone: no prompt, auto-install path:
         assert!(!should_prompt_update(
             Some("6.0.0 (snapshot 1)"),
             "6.0.0 (snapshot 2)",
-            false
+            false,
+            &no_skips
         ));
+    }
+
+    #[test]
+    fn should_prompt_update_honors_skipped_versions() {
+        // A skipped version never re-prompts, even when everything else
+        // says prompt (work item #5: the dialog does not reappear).
+        let skipped = vec!["6.1.2402".to_string()];
+        assert!(!should_prompt_update(
+            Some("6.1.2400"),
+            "6.1.2402",
+            true,
+            &skipped
+        ));
+        // A skipped OLD version does not suppress a NEWER one:
+        assert!(should_prompt_update(
+            Some("6.1.2400"),
+            "6.1.2403",
+            true,
+            &skipped
+        ));
+    }
+
+    #[test]
+    fn decide_after_check_launches_installed_when_latest_was_skipped() {
+        // A skipped version must neither prompt NOR silently install: the
+        // installed instance simply launches (and the reported version is
+        // the installed one, not the skipped offering).
+        let skipped = vec!["6.1.2402".to_string()];
+        assert_eq!(
+            decide_after_check(Some("6.1.2400"), "6.1.2402", true, &skipped),
+            AfterCheck::UpToDate("6.1.2400".to_string())
+        );
+        // ... also with auto-update disabled and nothing installed changes
+        // nothing about the rule (the skip only matters with an instance).
+        assert_eq!(
+            decide_after_check(Some("6.1.2400"), "6.1.2402", true, &[]),
+            AfterCheck::Prompt
+        );
+        // A NEWER version than the skipped one prompts again:
+        assert_eq!(
+            decide_after_check(Some("6.1.2400"), "6.1.2403", true, &skipped),
+            AfterCheck::Prompt
+        );
+        // Up to date (no skip involved): UpToDate with the fetched version.
+        assert_eq!(
+            decide_after_check(Some("6.1.2403"), "6.1.2403", true, &skipped),
+            AfterCheck::UpToDate("6.1.2403".to_string())
+        );
+        // First run: install without asking.
+        assert_eq!(
+            decide_after_check(None, "6.1.2402", false, &skipped),
+            AfterCheck::Install
+        );
     }
 
     #[test]
@@ -2090,7 +2233,12 @@ mod tests {
         assert!(
             all_text(&shapes)
                 .iter()
-                .any(|t| t.contains("The current version is JIPipe unknown")),
+                .any(|t| {
+                    t.contains(&format!(
+                        "The current version is {} unknown",
+                        channel::PRODUCT_NAME
+                    ))
+                }),
             "texts: {:?}",
             all_text(&shapes)
         );
@@ -2918,8 +3066,12 @@ mod tests {
     #[test]
     fn render_chrome_uses_heading_sizes() {
         let shapes = render_shapes(GuiState::Checking, egui::Theme::Light);
+        let checking = format!(
+            "Checking for the latest {} build...",
+            channel::PRODUCT_NAME
+        );
         assert_eq!(
-            text_section_font_size(&shapes, "Checking for latest snapshot..."),
+            text_section_font_size(&shapes, &checking),
             Some(theme::FONT_HUGE),
             "state headings must use JIPipe's huge (16pt) font size"
         );

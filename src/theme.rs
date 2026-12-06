@@ -10,6 +10,7 @@
 //! The launcher follows the OS theme and re-applies it whenever the system
 //! theme changes.
 
+use crate::channel;
 use egui::{Color32, FontId, TextureHandle, TextStyle, Visuals};
 use std::sync::Arc;
 
@@ -89,11 +90,6 @@ pub const FONT_NORMAL: f32 = 12.0;
 pub const FONT_SMALL: f32 = 11.0;
 /// JIPipe style `font-size-huge`, used for headings.
 pub const FONT_HUGE: f32 = 16.0;
-
-/// The JIPipe product name as shown in the UI. Work item #6 runs the
-/// launcher on the snapshot channel under the standard name; work item #3
-/// flips this to the release-channel naming (e.g. "JIPipe Volvox").
-pub const PRODUCT_NAME: &str = "JIPipe";
 
 /// Java's `Color.darker()` (`JIPipeDesktopRoundedButtonUI` hover/pressed
 /// derivation): every channel multiplied by 0.7, truncated toward zero.
@@ -391,19 +387,27 @@ fn decode_logo_image(bytes: &[u8]) -> Result<egui::ColorImage, image::ImageError
 }
 
 /// The header lockup for the given theme tone as an in-memory image for
-/// display in the header (the wordmark is part of the asset — never retyped
-/// as UI text).
+/// display in the header (the wordmark is part of the asset - never retyped
+/// as UI text). The volvox build shows the volvox lockups.
 pub fn load_header_logo(brightness: Brightness) -> Result<egui::ColorImage, image::ImageError> {
-    decode_logo_image(match brightness {
-        Brightness::Light => HEADER_LOGO_LIGHT_PNG,
-        Brightness::Dark => HEADER_LOGO_DARK_PNG,
-    })
+    let bytes = match (channel::IS_VOLVOX, brightness) {
+        (true, Brightness::Light) => HEADER_LOGO_VOLVOX_LIGHT_PNG,
+        (true, Brightness::Dark) => HEADER_LOGO_VOLVOX_DARK_PNG,
+        (false, Brightness::Light) => HEADER_LOGO_LIGHT_PNG,
+        (false, Brightness::Dark) => HEADER_LOGO_DARK_PNG,
+    };
+    decode_logo_image(bytes)
 }
 
 /// The window icon as `egui::IconData` (unmultiplied RGBA bytes + size) for
-/// the native window icon — the square brand mark.
+/// the native window icon - the square brand mark of this channel's product.
 pub fn window_icon() -> Option<egui::IconData> {
-    match decode_png(WINDOW_ICON_PNG) {
+    let png = if channel::IS_VOLVOX {
+        VOLVOX_WINDOW_ICON_PNG
+    } else {
+        WINDOW_ICON_PNG
+    };
+    match decode_png(png) {
         Ok((rgba, width, height)) => Some(egui::IconData { rgba, width, height }),
         Err(e) => {
             eprintln!("Failed to decode window icon: {e}");
@@ -639,12 +643,17 @@ mod tests {
     #[test]
     fn header_lockups_decode_per_tone() {
         // The header assets are the supplied lockups WITH the wordmark baked
-        // in (light 1024x291, dark 923x253). The exact dimensions pin the
-        // correct files: a square-mark swap fails here.
+        // in. The exact dimensions pin the correct files: a square-mark swap
+        // fails here. The volvox build uses the volvox lockups.
+        let (light_w, light_h, dark_w, dark_h) = if channel::IS_VOLVOX {
+            (1920, 546, 1731, 474)
+        } else {
+            (1024, 291, 923, 253)
+        };
         let light = load_header_logo(Brightness::Light).expect("light lockup must decode");
-        assert_eq!((light.width(), light.height()), (1024, 291));
+        assert_eq!((light.width(), light.height()), (light_w, light_h));
         let dark = load_header_logo(Brightness::Dark).expect("dark lockup must decode");
-        assert_eq!((dark.width(), dark.height()), (923, 253));
+        assert_eq!((dark.width(), dark.height()), (dark_w, dark_h));
     }
 
     #[test]
@@ -669,5 +678,32 @@ mod tests {
         assert_eq!(icon.width, 512);
         assert_eq!(icon.height, 512);
         assert_eq!(icon.rgba.len(), 512 * 512 * 4);
+    }
+
+    #[cfg(feature = "volvox")]
+    #[test]
+    fn volvox_channel_uses_the_volvox_assets() {
+        // The volvox build brands itself with the volvox lockups (their own
+        // dimensions) and exactly the volvox window mark (bytes, not size).
+        let light = load_header_logo(Brightness::Light).expect("light lockup must decode");
+        assert_eq!((light.width(), light.height()), (1920, 546));
+        let dark = load_header_logo(Brightness::Dark).expect("dark lockup must decode");
+        assert_eq!((dark.width(), dark.height()), (1731, 474));
+        let icon = window_icon().expect("window icon must decode");
+        let (rgba, w, h) = decode_png(VOLVOX_WINDOW_ICON_PNG).expect("volvox icon decodes");
+        assert_eq!((icon.width, icon.height), (w, h));
+        assert_eq!(icon.rgba, rgba);
+    }
+
+    #[cfg(not(feature = "volvox"))]
+    #[test]
+    fn stable_channel_uses_the_jipipe_assets() {
+        // The stable build keeps the JIPipe branding.
+        let light = load_header_logo(Brightness::Light).expect("light lockup must decode");
+        assert_eq!((light.width(), light.height()), (1024, 291));
+        let icon = window_icon().expect("window icon must decode");
+        let (rgba, w, h) = decode_png(WINDOW_ICON_PNG).expect("jipipe icon decodes");
+        assert_eq!((icon.width, icon.height), (w, h));
+        assert_eq!(icon.rgba, rgba);
     }
 }

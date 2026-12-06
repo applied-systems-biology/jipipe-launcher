@@ -1,3 +1,4 @@
+use crate::channel;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +36,7 @@ pub fn detect_mode_from_name(binary_name: &str) -> Option<LaunchMode> {
 
 pub fn data_dir() -> PathBuf {
     let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join("JIPipeLauncher")
+    base.join(channel::DATA_DIR_NAME)
 }
 
 pub fn config_path() -> PathBuf {
@@ -43,11 +44,13 @@ pub fn config_path() -> PathBuf {
 }
 
 pub fn instance_dir() -> PathBuf {
-    data_dir().join("instances").join("snapshot")
+    data_dir().join("instances").join(channel::INSTANCE_DIR_NAME)
 }
 
 pub fn instance_temp_dir() -> PathBuf {
-    data_dir().join("instances").join("snapshot-temp")
+    data_dir()
+        .join("instances")
+        .join(format!("{}-temp", channel::INSTANCE_DIR_NAME))
 }
 
 pub fn jaunch_executable_name(mode: LaunchMode) -> &'static str {
@@ -100,8 +103,14 @@ mod tests {
     }
 
     #[test]
-    fn test_instance_dir_contains_snapshot() {
+    fn test_instance_dir_is_channel_scoped() {
         let dir = instance_dir();
-        assert!(dir.to_string_lossy().contains("snapshot"));
+        assert!(dir.to_string_lossy().contains(channel::INSTANCE_DIR_NAME));
+    }
+
+    #[test]
+    fn test_data_dir_is_channel_scoped() {
+        let dir = data_dir();
+        assert!(dir.ends_with(channel::DATA_DIR_NAME));
     }
 }

@@ -1,13 +1,25 @@
 [package]
 name = "jipipe-launcher"
-version = "2.1.3"
+version = "2.2.0"
 edition = "2021"
 license = "MIT"
 description = "Launcher application for JIPipe"
 
+[features]
+# The compile-time channel (work item #5): exactly one of the two features
+# must be selected; `build.rs` fails builds that select zero or both.
+stable = []
+volvox = []
+
 [[bin]]
 name = "jipipe-launcher"
 path = "src/main.rs"
+required-features = ["stable"]
+
+[[bin]]
+name = "jipipe-volvox-launcher"
+path = "src/main.rs"
+required-features = ["volvox"]
 
 [build-dependencies]
 winres = "0.1"

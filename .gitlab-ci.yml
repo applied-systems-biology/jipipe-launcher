@@ -14,8 +14,7 @@ variables:
 # One base image for every Linux CI job (see ci/Dockerfile): built and
 # pushed by the launcher_ci_base_image job when ci/Dockerfile changes on
 # master, so no job installs packages at runtime. Pattern from jipipe-3
-# (jipipe_ci_base_image). Windows/macOS run on shell executors, which
-# ignore `image:`.
+# (jipipe_ci_base_image).
 default:
   image: appsysbiohkijena/jipipe-launcher-ci-base:latest
 
@@ -48,14 +47,21 @@ launcher_ci_base_image:
       when: manual
       allow_failure: true
 
+# Every OS builds BOTH channel products (work item #5): the stable
+# launcher (jipipe-launcher-stable-*) and the volvox launcher
+# (jipipe-volvox-launcher-*). One tag publishes both flavors into the
+# same package version.
 build:linux:
   stage: build
   script:
-    - cargo build --release
-    - cp target/release/jipipe-launcher jipipe-launcher-linux-x64
+    - cargo build --release --features stable
+    - cp target/release/jipipe-launcher jipipe-launcher-stable-linux-x64
+    - cargo build --release --features volvox
+    - cp target/release/jipipe-volvox-launcher jipipe-volvox-launcher-linux-x64
   artifacts:
     paths:
-      - jipipe-launcher-linux-x64
+      - jipipe-launcher-stable-linux-x64
+      - jipipe-volvox-launcher-linux-x64
     expire_in: 1 week
   cache:
     paths:
@@ -67,11 +73,14 @@ build:windows:
   tags:
     - windows
   script:
-    - cargo build --release
-    - copy target\release\jipipe-launcher.exe jipipe-launcher-win64.exe
+    - cargo build --release --features stable
+    - copy target\release\jipipe-launcher.exe jipipe-launcher-stable-win64.exe
+    - cargo build --release --features volvox
+    - copy target\release\jipipe-volvox-launcher.exe jipipe-volvox-launcher-win64.exe
   artifacts:
     paths:
-      - jipipe-launcher-win64.exe
+      - jipipe-launcher-stable-win64.exe
+      - jipipe-volvox-launcher-win64.exe
     expire_in: 1 week
   cache:
     paths:
@@ -83,11 +92,14 @@ build:macos:
   tags:
     - macos
   script:
-    - cargo build --release
-    - cp target/release/jipipe-launcher jipipe-launcher-macos
+    - cargo build --release --features stable
+    - cp target/release/jipipe-launcher jipipe-launcher-stable-macos
+    - cargo build --release --features volvox
+    - cp target/release/jipipe-volvox-launcher jipipe-volvox-launcher-macos
   artifacts:
     paths:
-      - jipipe-launcher-macos
+      - jipipe-launcher-stable-macos
+      - jipipe-volvox-launcher-macos
     expire_in: 1 week
   cache:
     paths:
@@ -99,13 +111,17 @@ package:linux:
   needs:
     - build:linux
   script:
-    - chmod +x jipipe-launcher-linux-x64
-    - tar -czf jipipe-launcher-linux-x64.tar.gz jipipe-launcher-linux-x64
-    - bash packaging/build-appimage.sh
+    - chmod +x jipipe-launcher-stable-linux-x64 jipipe-volvox-launcher-linux-x64
+    - tar -czf jipipe-launcher-stable-linux-x64.tar.gz jipipe-launcher-stable-linux-x64
+    - tar -czf jipipe-volvox-launcher-linux-x64.tar.gz jipipe-volvox-launcher-linux-x64
+    - bash packaging/build-appimage.sh stable
+    - bash packaging/build-appimage.sh volvox
   artifacts:
     paths:
-      - jipipe-launcher-linux-x64.tar.gz
-      - jipipe-launcher-linux-x64.AppImage
+      - jipipe-launcher-stable-linux-x64.tar.gz
+      - jipipe-launcher-stable-linux-x64.AppImage
+      - jipipe-volvox-launcher-linux-x64.tar.gz
+      - jipipe-volvox-launcher-linux-x64.AppImage
     expire_in: 1 week
   only:
     - tags
@@ -118,14 +134,24 @@ package:windows:
   needs:
     - build:windows
   script:
-    - powershell Compress-Archive -Path jipipe-launcher-win64.exe -DestinationPath jipipe-launcher-win64.zip
-    - copy jipipe-launcher-win64.exe packaging\nsis\jipipe-launcher-win64.exe
-    - makensis packaging\nsis\jipipe-launcher.nsi
-    - move packaging\nsis\jipipe-launcher-win64-installer.exe jipipe-launcher-win64-installer.exe
+    # The volvox installer/portable keep the LEGACY installed exe name
+    # (JIPipeLauncher install dir, jipipe-launcher-win64.exe): the volvox
+    # product is the successor of the snapshot launcher and upgrades such
+    # installs in place.
+    - copy jipipe-launcher-stable-win64.exe packaging\nsis\jipipe-launcher-stable-win64.exe
+    - copy jipipe-volvox-launcher-win64.exe packaging\nsis\jipipe-launcher-win64.exe
+    - powershell Compress-Archive -Path jipipe-launcher-stable-win64.exe -DestinationPath jipipe-launcher-stable-win64.zip
+    - powershell Compress-Archive -Path jipipe-volvox-launcher-win64.exe -DestinationPath jipipe-volvox-launcher-win64.zip
+    - makensis -V2 "-DAPPNAME=JIPipe Stable Launcher" "-DEXENAME=jipipe-launcher-stable-win64.exe" "-DINSTALLDIRNAME=JIPipeLauncherStable" "-DREGROOTNAME=JIPipeLauncherStable" "-DUNINSTALLID=JIPipeLauncherStable" "-DPRODUCTSHORTCUT=JIPipe" "-DIMAGEJSHORTCUT=ImageJ (JIPipe)" "-DOUTFILEBASE=jipipe-launcher-stable-win64-installer" "-DAPPDESCRIPTION=Launcher for stable JIPipe releases" packaging\nsis\jipipe-launcher.nsi
+    - makensis -V2 "-DAPPNAME=JIPipe Volvox Launcher" "-DEXENAME=jipipe-launcher-win64.exe" "-DPRODUCTSHORTCUT=JIPipe Volvox" "-DIMAGEJSHORTCUT=ImageJ (JIPipe Volvox)" "-DICONFILE=jipipe-volvox.ico" "-DOUTFILEBASE=jipipe-volvox-launcher-win64-installer" -DREMOVELEGACYSNAPSHOTSHORTCUTS packaging\nsis\jipipe-launcher.nsi
+    - move packaging\nsis\jipipe-launcher-stable-win64-installer.exe jipipe-launcher-stable-win64-installer.exe
+    - move packaging\nsis\jipipe-volvox-launcher-win64-installer.exe jipipe-volvox-launcher-win64-installer.exe
   artifacts:
     paths:
-      - jipipe-launcher-win64.zip
-      - jipipe-launcher-win64-installer.exe
+      - jipipe-launcher-stable-win64.zip
+      - jipipe-launcher-stable-win64-installer.exe
+      - jipipe-volvox-launcher-win64.zip
+      - jipipe-volvox-launcher-win64-installer.exe
     expire_in: 1 week
   only:
     - tags
@@ -138,11 +164,13 @@ package:macos:
   needs:
     - build:macos
   script:
-    - chmod +x jipipe-launcher-macos
-    - bash packaging/build-macos-app.sh
+    - chmod +x jipipe-launcher-stable-macos jipipe-volvox-launcher-macos
+    - bash packaging/build-macos-app.sh stable
+    - bash packaging/build-macos-app.sh volvox
   artifacts:
     paths:
-      - jipipe-launcher-macos.zip
+      - jipipe-launcher-stable-macos.zip
+      - jipipe-volvox-launcher-macos.zip
     expire_in: 1 week
   only:
     - tags
@@ -161,7 +189,7 @@ publish:linux:
       fi
     - VERSION="${CI_COMMIT_TAG:-snapshot${CI_PIPELINE_IID}}"
     - |
-      for f in jipipe-launcher-linux-x64.tar.gz jipipe-launcher-linux-x64.AppImage; do
+      for f in jipipe-launcher-stable-linux-x64.tar.gz jipipe-launcher-stable-linux-x64.AppImage jipipe-volvox-launcher-linux-x64.tar.gz jipipe-volvox-launcher-linux-x64.AppImage; do
         echo "Uploading $f ..."
         curl --header "PRIVATE-TOKEN: $PACKAGE_UPLOAD_TOKEN" \
              --upload-file "$f" \
@@ -183,10 +211,14 @@ publish:linux:
       echo "$RESP" | grep -q '"version"' || { echo "Package not found"; exit 1; }
   artifacts:
     paths:
-      - jipipe-launcher-linux-x64.tar.gz
-      - jipipe-launcher-linux-x64.AppImage
-      - jipipe-launcher-linux-x64.tar.gz.sha256
-      - jipipe-launcher-linux-x64.AppImage.sha256
+      - jipipe-launcher-stable-linux-x64.tar.gz
+      - jipipe-launcher-stable-linux-x64.tar.gz.sha256
+      - jipipe-launcher-stable-linux-x64.AppImage
+      - jipipe-launcher-stable-linux-x64.AppImage.sha256
+      - jipipe-volvox-launcher-linux-x64.tar.gz
+      - jipipe-volvox-launcher-linux-x64.tar.gz.sha256
+      - jipipe-volvox-launcher-linux-x64.AppImage
+      - jipipe-volvox-launcher-linux-x64.AppImage.sha256
     expire_in: 1 month
   only:
     - tags
@@ -212,20 +244,26 @@ publish:windows:
         $VERSION = "snapshot$env:CI_PIPELINE_IID"
       }
     - |
-      foreach ($f in @("jipipe-launcher-win64.zip", "jipipe-launcher-win64-installer.exe")) {
+      foreach ($f in @("jipipe-launcher-stable-win64.zip", "jipipe-launcher-stable-win64-installer.exe", "jipipe-volvox-launcher-win64.zip", "jipipe-volvox-launcher-win64-installer.exe")) {
         Write-Host "Uploading $f ..."
         $url = "$env:CI_API_V4_URL/projects/$env:CI_PROJECT_ID/packages/generic/$env:PACKAGE_NAME/$VERSION/$f"
         curl.exe --header "PRIVATE-TOKEN: $env:PACKAGE_UPLOAD_TOKEN" --upload-file "$f" --retry 3 --retry-delay 5 --retry-all-errors $url --fail-with-body
+        if ($LASTEXITCODE -ne 0) { Write-Host "Upload failed: $f (curl exit $LASTEXITCODE)"; exit 1 }
         $hash = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
         Set-Content -Path "${f}.sha256" -Value $hash -NoNewline
         curl.exe --header "PRIVATE-TOKEN: $env:PACKAGE_UPLOAD_TOKEN" --upload-file "${f}.sha256" --retry 3 --retry-delay 5 --retry-all-errors "${url}.sha256" --fail-with-body
+        if ($LASTEXITCODE -ne 0) { Write-Host "Checksum upload failed: $f.sha256 (curl exit $LASTEXITCODE)"; exit 1 }
       }
   artifacts:
     paths:
-      - jipipe-launcher-win64.zip
-      - jipipe-launcher-win64-installer.exe
-      - jipipe-launcher-win64.zip.sha256
-      - jipipe-launcher-win64-installer.exe.sha256
+      - jipipe-launcher-stable-win64.zip
+      - jipipe-launcher-stable-win64-installer.exe
+      - jipipe-launcher-stable-win64.zip.sha256
+      - jipipe-launcher-stable-win64-installer.exe.sha256
+      - jipipe-volvox-launcher-win64.zip
+      - jipipe-volvox-launcher-win64-installer.exe
+      - jipipe-volvox-launcher-win64.zip.sha256
+      - jipipe-volvox-launcher-win64-installer.exe.sha256
     expire_in: 1 month
   only:
     - tags
@@ -246,23 +284,26 @@ publish:macos:
       fi
     - VERSION="${CI_COMMIT_TAG:-snapshot${CI_PIPELINE_IID}}"
     - |
-      echo "Uploading jipipe-launcher-macos.zip ..."
-      curl --header "PRIVATE-TOKEN: $PACKAGE_UPLOAD_TOKEN" \
-           --upload-file "jipipe-launcher-macos.zip" \
-           --retry 3 --retry-delay 5 --retry-all-errors \
-           "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$PACKAGE_NAME/$VERSION/jipipe-launcher-macos.zip" \
-           --fail-with-body
-    - |
-      shasum -a 256 "jipipe-launcher-macos.zip" | awk '{print $1}' > "jipipe-launcher-macos.zip.sha256"
-      curl --header "PRIVATE-TOKEN: $PACKAGE_UPLOAD_TOKEN" \
-           --upload-file "jipipe-launcher-macos.zip.sha256" \
-           --retry 3 --retry-delay 5 --retry-all-errors \
-           "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$PACKAGE_NAME/$VERSION/jipipe-launcher-macos.zip.sha256" \
-           --fail-with-body
+      for f in jipipe-launcher-stable-macos.zip jipipe-volvox-launcher-macos.zip; do
+        echo "Uploading $f ..."
+        curl --header "PRIVATE-TOKEN: $PACKAGE_UPLOAD_TOKEN" \
+             --upload-file "$f" \
+             --retry 3 --retry-delay 5 --retry-all-errors \
+             "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$PACKAGE_NAME/$VERSION/$f" \
+             --fail-with-body
+        shasum -a 256 "$f" | awk '{print $1}' > "$f.sha256"
+        curl --header "PRIVATE-TOKEN: $PACKAGE_UPLOAD_TOKEN" \
+             --upload-file "$f.sha256" \
+             --retry 3 --retry-delay 5 --retry-all-errors \
+             "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$PACKAGE_NAME/$VERSION/$f.sha256" \
+             --fail-with-body
+      done
   artifacts:
     paths:
-      - jipipe-launcher-macos.zip
-      - jipipe-launcher-macos.zip.sha256
+      - jipipe-launcher-stable-macos.zip
+      - jipipe-launcher-stable-macos.zip.sha256
+      - jipipe-volvox-launcher-macos.zip
+      - jipipe-volvox-launcher-macos.zip.sha256
     expire_in: 1 month
   only:
     - tags

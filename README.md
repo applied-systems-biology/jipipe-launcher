@@ -17,13 +17,19 @@ See the LICENSE file provided with the code for the full license.
 
 ## Overview
 
-The JIPipe Launcher is a native desktop application written in Rust that:
+The JIPipe Launcher is a native desktop application written in Rust that
+ships as two channel products (work item #5): **JIPipe** (stable channel)
+and **JIPipe Volvox** (rolling channel). Both are built from this crate with
+the channel fixed at compile time; each product:
 
-1. Queries the JIPipe CMS website REST API for the latest snapshot version
+1. Queries the JIPipe CMS website REST API for its channel's latest version
+   (`/api/channels/stable/latest` / `/api/channels/volvox/latest`)
 2. Asks before updating: when a newer JIPipe version is available (and one is
    already installed), it shows an update prompt with the current and available
-   versions, a changelog link (when the CMS provides one), and an
-   "Automatically update JIPipe" checkbox. With auto-update on (the default),
+   versions, a changelog link (when the CMS provides one), an
+   "Automatically update JIPipe" checkbox, and a Skip button that remembers
+   the offered version (the prompt never re-appears for it; a newer version
+   prompts again). With auto-update on (the default),
    the update starts after a 5-second countdown that can be cancelled;
    unchecking the box disables the countdown until the update is started
    manually. The very first install (nothing installed yet) runs without the
@@ -38,8 +44,8 @@ The UI follows JIPipe's desktop design language (light/dark, following the
 system theme).
 
 The launcher operates in two modes:
-- **JIPipe mode** (default): Launches JIPipe
-- **ImageJ mode**: Launches ImageJ/Fiji
+- **JIPipe mode** (default): launches JIPipe (with this product's channel display mode)
+- **ImageJ mode**: launches ImageJ/Fiji
 
 Mode is determined by the binary name or the `--mode jipipe|imagej` command-line flag.
 
@@ -52,30 +58,47 @@ Mode is determined by the binary name or the `--mode jipipe|imagej` command-line
 
 ### Build
 
+The launcher builds two channel products from the same crate (work item #5);
+the channel is selected at compile time and a build without one fails:
+
 ```bash
-cargo build --release
+# JIPipe (stable channel) -> target/release/jipipe-launcher
+cargo build --release --features stable
+
+# JIPipe Volvox (rolling channel) -> target/release/jipipe-volvox-launcher
+cargo build --release --features volvox
+
+# Tests must also name a channel:
+cargo test --features stable
+cargo test --features volvox
 ```
 
-The binary will be at `target/release/jipipe-launcher` (Linux/macOS) or `target\release\jipipe-launcher.exe` (Windows).
+A build with no channel feature, or with both, fails in `build.rs` - a
+release can never ship an ambiguous binary. `src/lib.rs` exists only so
+that no-feature builds reach that failure instead of silently building
+nothing; do not put code there.
 
 ## Configuration
 
-The launcher stores its configuration at:
+The launcher stores its configuration at (channel-scoped, work item #5):
 
-- **Windows:** `%APPDATA%\JIPipeLauncher\settings.json`
-- **Linux:** `~/.local/share/JIPipeLauncher/settings.json`
-- **macOS:** `~/Library/Application Support/JIPipeLauncher/settings.json`
+- **JIPipe Volvox:** `%APPDATA%\JIPipeLauncher\settings.json` (Windows),
+  `~/.local/share/JIPipeLauncher/settings.json` (Linux),
+  `~/Library/Application Support/JIPipeLauncher/settings.json` (macOS) -
+  the legacy directory, inherited from the snapshot launcher
+- **JIPipe (stable):** the same locations under
+  `JIPipeLauncherStable`
 
 ## CI/CD
 
-GitLab CI builds platform-specific packages and publishes them to the GitLab
-generic package registry.
+GitLab CI builds both channel products (work item #5) and publishes them to
+the GitLab generic package registry.
 
 ### Pipeline stages
 
-1. **build** — `cargo build --release` on Linux (Docker), Windows, and macOS runners
-2. **package** — Create platform archives (tar.gz, zip, AppImage, NSIS installer, macOS app bundle)
-3. **publish** — Upload all packages to the GitLab generic package registry
+1. **build**: `cargo build --release --features stable` and `cargo build --release --features volvox` on Linux (Docker), Windows, and macOS runners
+2. **package**: create platform archives per channel (tar.gz, zip, AppImage, NSIS installer, macOS app bundle)
+3. **publish**: upload all packages to the GitLab generic package registry
 
 Build jobs run on every push. Package and publish jobs run only on `master` and tags.
 
@@ -83,13 +106,21 @@ Build jobs run on every push. Package and publish jobs run only on `master` and 
 
 Packages are published under the package name `jipipe-launcher` in the GitLab
 generic package registry. The version is `snapshot{IID}` for master pushes, or
-the tag name for tag pushes.
+the tag name for tag pushes. One release carries BOTH channels' flavors:
 
-| Platform | Files |
-|----------|-------|
-| Linux | `jipipe-launcher-linux-x64.tar.gz`, `jipipe-launcher-linux-x64.AppImage` |
-| Windows | `jipipe-launcher-win64.zip`, `jipipe-launcher-win64-installer.exe` |
-| macOS | `jipipe-launcher-macos.zip` |
+| Channel | Platform | Files |
+|---------|----------|-------|
+| stable | Linux | `jipipe-launcher-stable-linux-x64.tar.gz`, `jipipe-launcher-stable-linux-x64.AppImage` |
+| stable | Windows | `jipipe-launcher-stable-win64.zip`, `jipipe-launcher-stable-win64-installer.exe` |
+| stable | macOS | `jipipe-launcher-stable-macos.zip` |
+| volvox | Linux | `jipipe-volvox-launcher-linux-x64.tar.gz`, `jipipe-volvox-launcher-linux-x64.AppImage` |
+| volvox | Windows | `jipipe-volvox-launcher-win64.zip`, `jipipe-volvox-launcher-win64-installer.exe` |
+| volvox | macOS | `jipipe-volvox-launcher-macos.zip` |
+
+The volvox product installs under the legacy layout (install dir
+`JIPipeLauncher`, exe `jipipe-launcher-win64.exe`), so its installer upgrades
+an existing snapshot-launcher install in place; the stable product installs
+under `JIPipeLauncherStable`. Both can coexist on one machine.
 
 ### Required CI/CD variables
 

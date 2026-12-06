@@ -6,6 +6,7 @@
 //! (Tasks 5/6) build on the [`UpdatePlan`] produced here.
 
 use crate::api;
+use crate::channel;
 use crate::archive;
 use crate::config::{Config, PendingLauncherUpdate};
 use crate::download;
@@ -315,10 +316,10 @@ fn artifact_extension(artifact: &api::DownloadInfo) -> &'static str {
 /// for an AppImage child points into the read-only `/tmp/.mount_*/…` squashfs.
 pub fn staged_source(form: InstallForm, staging: &Path) -> PathBuf {
     match form {
-        InstallForm::MacosBundle => staging.join("extract/JIPipe Launcher.app"),
-        InstallForm::Windows => staging.join("extract/jipipe-launcher-win64.exe"),
-        InstallForm::LinuxBinary => staging.join("extract/jipipe-launcher-linux-x64"),
-        InstallForm::LinuxAppImage => staging.join("jipipe-launcher-linux-x64.AppImage"),
+        InstallForm::MacosBundle => staging.join("extract").join(channel::MACOS_BUNDLE_NAME),
+        InstallForm::Windows => staging.join("extract").join(channel::WIN_EXE_NAME),
+        InstallForm::LinuxBinary => staging.join("extract").join(channel::LINUX_EXE_NAME),
+        InstallForm::LinuxAppImage => staging.join(channel::APPIMAGE_NAME),
     }
 }
 
@@ -332,7 +333,10 @@ pub fn staged_source(form: InstallForm, staging: &Path) -> PathBuf {
 pub fn staged_child_image(form: InstallForm, staging: &Path) -> PathBuf {
     match form {
         InstallForm::MacosBundle => staging
-            .join("extract/JIPipe Launcher.app/Contents/MacOS/jipipe-launcher"),
+            .join("extract")
+            .join(channel::MACOS_BUNDLE_NAME)
+            .join("Contents/MacOS")
+            .join(channel::MACOS_EXE_NAME),
         InstallForm::Windows => staged_source(form, staging),
         InstallForm::LinuxBinary => staged_source(form, staging),
         InstallForm::LinuxAppImage => staged_source(form, staging),
@@ -501,7 +505,7 @@ pub fn download_and_stage(
         "artifact{}",
         artifact_extension(&plan.artifact)
     ));
-    let appimage_staged_path = root.join("jipipe-launcher-linux-x64.AppImage");
+    let appimage_staged_path = root.join(channel::APPIMAGE_NAME);
 
     // 1. Download (with mirror fallback).
     if let Err(e) = download::download_with_mirror(
@@ -563,7 +567,7 @@ pub fn download_and_stage(
                 cleanup_staging(&root);
                 return Err(e);
             }
-            extract_dir.join("jipipe-launcher-win64.exe")
+            extract_dir.join(channel::WIN_EXE_NAME)
         }
         InstallForm::MacosBundle => {
             let extract_dir = root.join("extract");
@@ -574,7 +578,7 @@ pub fn download_and_stage(
             // The apply item is the staged bundle directory itself (the
             // thing [`staged_source`] resolves); it must be present in the
             // archive.
-            let bundle = extract_dir.join("JIPipe Launcher.app");
+            let bundle = extract_dir.join(channel::MACOS_BUNDLE_NAME);
             if !bundle.is_dir() {
                 cleanup_staging(&root);
                 return Err(format!(
@@ -594,7 +598,7 @@ pub fn download_and_stage(
                 cleanup_staging(&root);
                 return Err(e);
             }
-            extract_dir.join("jipipe-launcher-linux-x64")
+            extract_dir.join(channel::LINUX_EXE_NAME)
         }
     };
 
@@ -2292,19 +2296,19 @@ mod tests {
 
         assert_eq!(
             staged_source(InstallForm::Windows, staging),
-            staging.join("extract/jipipe-launcher-win64.exe")
+            staging.join("extract").join(channel::WIN_EXE_NAME)
         );
         assert_eq!(
             staged_source(InstallForm::LinuxBinary, staging),
-            staging.join("extract/jipipe-launcher-linux-x64")
+            staging.join("extract").join(channel::LINUX_EXE_NAME)
         );
         assert_eq!(
             staged_source(InstallForm::LinuxAppImage, staging),
-            staging.join("jipipe-launcher-linux-x64.AppImage")
+            staging.join(channel::APPIMAGE_NAME)
         );
         assert_eq!(
             staged_source(InstallForm::MacosBundle, staging),
-            staging.join("extract/JIPipe Launcher.app"),
+            staging.join("extract").join(channel::MACOS_BUNDLE_NAME),
             "the macOS replace source is the bundle DIRECTORY"
         );
 
@@ -2324,7 +2328,11 @@ mod tests {
         // macOS: the child runs the inner bundle binary, NOT the bundle dir.
         assert_eq!(
             staged_child_image(InstallForm::MacosBundle, staging),
-            staging.join("extract/JIPipe Launcher.app/Contents/MacOS/jipipe-launcher")
+            staging
+                .join("extract")
+                .join(channel::MACOS_BUNDLE_NAME)
+                .join("Contents/MacOS")
+                .join(channel::MACOS_EXE_NAME)
         );
     }
 
@@ -2590,7 +2598,7 @@ mod tests {
         let extract = staging.join("extract");
         fs::create_dir_all(&extract).unwrap();
         // The staged binary the LinuxBinary apply renames over the target.
-        let _staged = touch(&extract, "jipipe-launcher-linux-x64");
+        let _staged = touch(&extract, channel::LINUX_EXE_NAME);
         let target = touch(&dir, "launcher-old");
         // A cooldown left over from an earlier failure: success must clear it.
         let mut cfg = Config::default();
@@ -2637,7 +2645,7 @@ mod tests {
         let staging = dir.join("staging");
         let extract = staging.join("extract");
         fs::create_dir_all(&extract).unwrap();
-        let _staged = touch(&extract, "jipipe-launcher-linux-x64");
+        let _staged = touch(&extract, channel::LINUX_EXE_NAME);
         let target = touch(&dir, "launcher-old");
         let args = vec!["--mode".to_string(), "imagej".to_string()];
 

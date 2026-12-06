@@ -1,4 +1,24 @@
 fn main() {
+    // The compile-time channel guard (work item #5): exactly one of the two
+    // channel features must be selected, so a release can never ship an
+    // ambiguous binary. build.rs runs for every cargo command, which makes
+    // this the one place a no-feature build can be failed reliably.
+    let stable = std::env::var_os("CARGO_FEATURE_STABLE").is_some();
+    let volvox = std::env::var_os("CARGO_FEATURE_VOLVOX").is_some();
+    match (stable, volvox) {
+        (true, true) => panic!(
+            "Ambiguous channel: build with --features stable OR --features volvox, not both"
+        ),
+        (false, false) => panic!(
+            "No channel selected: build with --features stable or --features volvox"
+        ),
+        _ => {}
+    }
+    let icon = if volvox {
+        "packaging/nsis/icons/jipipe-volvox.ico"
+    } else {
+        "packaging/nsis/icons/jipipe.ico"
+    };
     // Embed the JIPipe icon into the Windows executable so the exe itself,
     // the taskbar, and Alt-Tab show the JIPipe symbol.
     //
@@ -11,10 +31,7 @@ fn main() {
     // resource compiler on the build host must not break the release.
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "windows" {
-        match winres::WindowsResource::new()
-            .set_icon("packaging/nsis/icons/jipipe.ico")
-            .compile()
-        {
+        match winres::WindowsResource::new().set_icon(icon).compile() {
             Ok(()) => {}
             Err(e) => {
                 println!(
