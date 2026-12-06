@@ -1,3 +1,4 @@
+use crate::channel;
 use crate::platform;
 use serde::Deserialize;
 
@@ -89,8 +90,18 @@ pub fn normalize(data: ReleaseData) -> SnapshotInfo {
     }
 }
 
+/// The full URL of this channel's CMS "latest release" endpoint:
+/// the configured base URL plus the channel's API path.
+pub fn latest_endpoint_url(api_base_url: &str) -> String {
+    format!(
+        "{}{}",
+        api_base_url.trim_end_matches('/'),
+        channel::CMS_LATEST_PATH
+    )
+}
+
 pub fn fetch_latest_snapshot(api_base_url: &str) -> Result<SnapshotInfo, String> {
-    let url = format!("{}/api/snapshots/latest", api_base_url.trim_end_matches('/'));
+    let url = latest_endpoint_url(api_base_url);
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -229,6 +240,24 @@ mod tests {
         }"#;
         let d: ApiDownload = serde_json::from_str(json).unwrap();
         assert_eq!(d.mirror_url, Some("https://mirror.example.com/file.tar.gz".to_string()));
+    }
+
+    #[test]
+    fn latest_endpoint_url_builds_the_channel_path() {
+        let url = latest_endpoint_url("https://jipipe.hki-jena.de");
+        assert!(url.starts_with("https://jipipe.hki-jena.de"));
+        assert!(url.ends_with(channel::CMS_LATEST_PATH));
+        #[cfg(feature = "volvox")]
+        assert!(url.ends_with("/api/channels/volvox/latest"));
+        #[cfg(not(feature = "volvox"))]
+        assert!(url.ends_with("/api/channels/stable/latest"));
+    }
+
+    #[test]
+    fn latest_endpoint_url_trims_the_trailing_slash() {
+        let url = latest_endpoint_url("https://jipipe.hki-jena.de/");
+        assert!(!url.contains("//api"));
+        assert!(url.ends_with(channel::CMS_LATEST_PATH));
     }
 
     #[test]
