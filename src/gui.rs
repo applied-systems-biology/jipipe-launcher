@@ -9,7 +9,7 @@ use crate::self_update;
 use crate::theme;
 use crate::widgets;
 use egui::{pos2, Color32, Rect, TextureHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -1445,38 +1445,37 @@ fn spawn_worker(
                 });
 
                 let instance_installed = instance::is_instance_installed();
-                let needs_update = version_differs(
-                    config.installed_version.as_deref(),
-                    &snapshot.version,
-                );
-
-                if should_prompt_update(
+                match decide_after_check(
                     config.installed_version.as_deref(),
                     &snapshot.version,
                     instance_installed,
                     &config.skipped_versions,
                 ) {
-                    // Update available and an instance exists: hand the
-                    // decision to the update prompt and stop. The GUI starts
-                    // the download phase (spawn_download_worker) on demand.
-                    send_progress(
-                        &tx,
-                        &ctx,
-                        ProgressMessage::UpdateAvailable {
-                            snapshot,
-                            current: config.installed_version.clone().unwrap_or_default(),
-                        },
-                    );
-                    return;
+                    AfterCheck::UpToDate(shown) => {
+                        send_progress(&tx, &ctx, ProgressMessage::UpToDate(shown));
+                        return;
+                    }
+                    AfterCheck::Prompt => {
+                        // Update available and an instance exists: hand the
+                        // decision to the update prompt and stop. The GUI
+                        // starts the download phase (spawn_download_worker)
+                        // on demand.
+                        send_progress(
+                            &tx,
+                            &ctx,
+                            ProgressMessage::UpdateAvailable {
+                                snapshot,
+                                current: config.installed_version.clone().unwrap_or_default(),
+                            },
+                        );
+                        return;
+                    }
+                    AfterCheck::Install => {
+                        // First run (nothing installed yet): install without
+                        // asking.
+                        download_worker_body(&tx, &ctx, &snapshot, &cancel_flag);
+                    }
                 }
-
-                if !needs_update && instance_installed {
-                    send_progress(&tx, &ctx, ProgressMessage::UpToDate(snapshot.version));
-                    return;
-                }
-
-                // First run (nothing installed yet): install without asking.
-                download_worker_body(&tx, &ctx, &snapshot, &cancel_flag);
             }
             Err(api_err) => {
                 if instance::is_instance_installed() {
@@ -1500,6 +1499,23 @@ fn spawn_worker(
     });
 }
 
+/// The temp file the JIPipe archive downloads into. Channel-scoped (the
+/// data dir name) so the two launcher products downloading in parallel
+/// never write the same file, and version-scoped so repeat downloads of
+/// different versions never collide.
+fn archive_download_path(version: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "{}-{}.{}",
+        channel::DATA_DIR_NAME,
+        version.replace(' ', "-"),
+        if cfg!(target_os = "linux") {
+            "tar.gz"
+        } else {
+            "zip"
+        }
+    ))
+}
+
 /// True when the fetched version differs from the installed one (a missing
 /// installed version counts as different). The single version-compare rule
 /// for the JIPipe update flow; `should_prompt_update` builds on it.
@@ -1521,6 +1537,44 @@ fn should_prompt_update(
     version_differs(installed, latest)
         && instance_installed
         && !skipped.iter().any(|v| v == latest)
+}
+
+/// What the check worker does with the fetched release after the launcher
+/// self-update block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AfterCheck {
+    /// Hand the decision to the update prompt.
+    Prompt,
+    /// Nothing to do: launch/keep the installed version. Carries the
+    /// version the UI reports (the INSTALLED one when the offered version
+    /// was skipped - never advertise a version the user declined).
+    UpToDate(String),
+    /// First run (nothing installed): install without asking.
+    Install,
+}
+
+/// The single post-check decision rule. A skipped version with an
+/// installed instance is UpToDate (the installed version): it must not
+/// re-prompt and must never silently install.
+fn decide_after_check(
+    installed: Option<&str>,
+    latest: &str,
+    instance_installed: bool,
+    skipped: &[String],
+) -> AfterCheck {
+    let skipped_latest = skipped.iter().any(|v| v == latest);
+    if instance_installed && (skipped_latest || !version_differs(installed, latest)) {
+        let shown = if skipped_latest {
+            installed.unwrap_or(latest).to_string()
+        } else {
+            latest.to_string()
+        };
+        return AfterCheck::UpToDate(shown);
+    }
+    if should_prompt_update(installed, latest, instance_installed, skipped) {
+        return AfterCheck::Prompt;
+    }
+    AfterCheck::Install
 }
 
 /// The JIPipe download → extract → install phase, as a worker-thread body.
@@ -1548,15 +1602,7 @@ fn download_worker_body(
     };
 
     send_progress(tx, ctx, ProgressMessage::Downloading(snapshot.version.clone()));
-    let archive_path = std::env::temp_dir().join(format!(
-        "jipipe-snapshot-{}.{}",
-        snapshot.version.replace(' ', "-"),
-        if cfg!(target_os = "linux") {
-            "tar.gz"
-        } else {
-            "zip"
-        }
-    ));
+    let archive_path = archive_download_path(&snapshot.version);
 
     match download::download_with_mirror(
         &download_info,
@@ -1844,6 +1890,19 @@ mod tests {
     }
 
     #[test]
+    fn archive_download_path_is_channel_scoped() {
+        let path = archive_download_path("6.1.2402");
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(
+            name.starts_with(channel::DATA_DIR_NAME),
+            "the download temp file must carry the channel name: {name}"
+        );
+        assert!(name.contains("6.1.2402"));
+        let other = archive_download_path("6.1.2403");
+        assert_ne!(path, other, "different versions never collide");
+    }
+
+    #[test]
     fn should_prompt_update_truth_table() {
         let no_skips: Vec<String> = Vec::new();
         assert!(should_prompt_update(
@@ -1888,6 +1947,39 @@ mod tests {
             true,
             &skipped
         ));
+    }
+
+    #[test]
+    fn decide_after_check_launches_installed_when_latest_was_skipped() {
+        // A skipped version must neither prompt NOR silently install: the
+        // installed instance simply launches (and the reported version is
+        // the installed one, not the skipped offering).
+        let skipped = vec!["6.1.2402".to_string()];
+        assert_eq!(
+            decide_after_check(Some("6.1.2400"), "6.1.2402", true, &skipped),
+            AfterCheck::UpToDate("6.1.2400".to_string())
+        );
+        // ... also with auto-update disabled and nothing installed changes
+        // nothing about the rule (the skip only matters with an instance).
+        assert_eq!(
+            decide_after_check(Some("6.1.2400"), "6.1.2402", true, &[]),
+            AfterCheck::Prompt
+        );
+        // A NEWER version than the skipped one prompts again:
+        assert_eq!(
+            decide_after_check(Some("6.1.2400"), "6.1.2403", true, &skipped),
+            AfterCheck::Prompt
+        );
+        // Up to date (no skip involved): UpToDate with the fetched version.
+        assert_eq!(
+            decide_after_check(Some("6.1.2403"), "6.1.2403", true, &skipped),
+            AfterCheck::UpToDate("6.1.2403".to_string())
+        );
+        // First run: install without asking.
+        assert_eq!(
+            decide_after_check(None, "6.1.2402", false, &skipped),
+            AfterCheck::Install
+        );
     }
 
     #[test]

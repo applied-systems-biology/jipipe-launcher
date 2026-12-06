@@ -61,6 +61,40 @@ pub const IS_VOLVOX: bool = true;
 #[cfg(not(feature = "volvox"))]
 pub const IS_VOLVOX: bool = false;
 
+/// The Windows executable name inside this channel's archives and NSIS
+/// installer. The volvox product keeps the LEGACY name (it is the successor
+/// of the snapshot launcher and upgrades such installs in place; the
+/// deployed 2.1.3 launcher consumes the same archives during the handover).
+#[cfg(feature = "volvox")]
+pub const WIN_EXE_NAME: &str = "jipipe-launcher-win64.exe";
+#[cfg(not(feature = "volvox"))]
+pub const WIN_EXE_NAME: &str = "jipipe-launcher-stable-win64.exe";
+
+/// The Linux executable name inside this channel's tar.gz archive and
+/// AppImage bundle.
+#[cfg(feature = "volvox")]
+pub const LINUX_EXE_NAME: &str = "jipipe-launcher-linux-x64";
+#[cfg(not(feature = "volvox"))]
+pub const LINUX_EXE_NAME: &str = "jipipe-launcher-stable-linux-x64";
+
+/// The AppImage file name this channel's updater stages and replaces.
+#[cfg(feature = "volvox")]
+pub const APPIMAGE_NAME: &str = "jipipe-launcher-linux-x64.AppImage";
+#[cfg(not(feature = "volvox"))]
+pub const APPIMAGE_NAME: &str = "jipipe-launcher-stable-linux-x64.AppImage";
+
+/// The macOS app bundle directory name inside this channel's zip archive.
+#[cfg(feature = "volvox")]
+pub const MACOS_BUNDLE_NAME: &str = "JIPipe Launcher.app";
+#[cfg(not(feature = "volvox"))]
+pub const MACOS_BUNDLE_NAME: &str = "JIPipe Stable Launcher.app";
+
+/// The macOS executable name inside the bundle.
+#[cfg(feature = "volvox")]
+pub const MACOS_EXE_NAME: &str = "jipipe-launcher";
+#[cfg(not(feature = "volvox"))]
+pub const MACOS_EXE_NAME: &str = "jipipe-launcher-stable";
+
 #[cfg(all(test, feature = "stable", not(feature = "volvox")))]
 mod stable_channel_tests {
     use super::*;
@@ -75,6 +109,12 @@ mod stable_channel_tests {
         // separation from the legacy volvox namespace (Review Focus 2)
         assert_ne!(DATA_DIR_NAME, "JIPipeLauncher");
         assert_ne!(INSTANCE_DIR_NAME, "snapshot");
+        // the artifact member names the stable updater consumes
+        assert_eq!(WIN_EXE_NAME, "jipipe-launcher-stable-win64.exe");
+        assert_eq!(LINUX_EXE_NAME, "jipipe-launcher-stable-linux-x64");
+        assert_eq!(APPIMAGE_NAME, "jipipe-launcher-stable-linux-x64.AppImage");
+        assert_eq!(MACOS_BUNDLE_NAME, "JIPipe Stable Launcher.app");
+        assert_eq!(MACOS_EXE_NAME, "jipipe-launcher-stable");
     }
 }
 
@@ -89,5 +129,13 @@ mod volvox_channel_tests {
         assert_eq!(CMS_LATEST_PATH, "/api/channels/volvox/latest");
         assert_eq!(DISPLAY_MODE_ARG, "--display-mode=volvox");
         assert!(IS_VOLVOX);
+        // the artifact member names the volvox updater consumes: the LEGACY
+        // names, so the deployed 2.1.3 launcher can consume the same
+        // archives during the handover (Review Focus 1)
+        assert_eq!(WIN_EXE_NAME, "jipipe-launcher-win64.exe");
+        assert_eq!(LINUX_EXE_NAME, "jipipe-launcher-linux-x64");
+        assert_eq!(APPIMAGE_NAME, "jipipe-launcher-linux-x64.AppImage");
+        assert_eq!(MACOS_BUNDLE_NAME, "JIPipe Launcher.app");
+        assert_eq!(MACOS_EXE_NAME, "jipipe-launcher");
     }
 }
