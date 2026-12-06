@@ -52,11 +52,25 @@ Mode is determined by the binary name or the `--mode jipipe|imagej` command-line
 
 ### Build
 
+The launcher builds two channel products from the same crate (work item #5);
+the channel is selected at compile time and a build without one fails:
+
 ```bash
-cargo build --release
+# JIPipe (stable channel) -> target/release/jipipe-launcher
+cargo build --release --features stable
+
+# JIPipe Volvox (rolling channel) -> target/release/jipipe-volvox-launcher
+cargo build --release --features volvox
+
+# Tests must also name a channel:
+cargo test --features stable
+cargo test --features volvox
 ```
 
-The binary will be at `target/release/jipipe-launcher` (Linux/macOS) or `target\release\jipipe-launcher.exe` (Windows).
+A build with no channel feature, or with both, fails in `build.rs` - a
+release can never ship an ambiguous binary. `src/lib.rs` exists only so
+that no-feature builds reach that failure instead of silently building
+nothing; do not put code there.
 
 ## Configuration
 

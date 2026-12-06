@@ -4,6 +4,7 @@
 
 mod api;
 mod archive;
+mod channel;
 mod config;
 mod download;
 mod gui;
