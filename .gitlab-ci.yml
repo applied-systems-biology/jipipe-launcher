@@ -189,19 +189,32 @@ publish:linux:
       fi
     - VERSION="${CI_COMMIT_TAG:-snapshot${CI_PIPELINE_IID}}"
     - |
+      # Uploads must fail the job loudly: curl exits 0 on a 3xx redirect
+      # even with --fail-with-body (work item #10), so the HTTP status is
+      # checked explicitly. Anything but 201 is a failed publication.
+      upload_checked() {
+        local src="$1" dest="$2" code exit_code
+        code=$(curl --silent --show-error \
+                 --header "PRIVATE-TOKEN: $PACKAGE_UPLOAD_TOKEN" \
+                 --upload-file "$src" \
+                 --retry 3 --retry-delay 5 --retry-all-errors \
+                 --output /dev/null --write-out '%{http_code}' \
+                 "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$PACKAGE_NAME/$VERSION/$dest")
+        exit_code=$?
+        if [ "$exit_code" -ne 0 ]; then
+          echo "Upload failed: $src (curl exit $exit_code)"
+          exit 1
+        fi
+        if [ "$code" != "201" ]; then
+          echo "Upload failed: $src (HTTP $code)"
+          exit 1
+        fi
+      }
       for f in jipipe-launcher-stable-linux-x64.tar.gz jipipe-launcher-stable-linux-x64.AppImage jipipe-volvox-launcher-linux-x64.tar.gz jipipe-volvox-launcher-linux-x64.AppImage; do
         echo "Uploading $f ..."
-        curl --header "PRIVATE-TOKEN: $PACKAGE_UPLOAD_TOKEN" \
-             --upload-file "$f" \
-             --retry 3 --retry-delay 5 --retry-all-errors \
-             "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$PACKAGE_NAME/$VERSION/$f" \
-             --fail-with-body
+        upload_checked "$f" "$f"
         sha256sum "$f" | awk '{print $1}' > "$f.sha256"
-        curl --header "PRIVATE-TOKEN: $PACKAGE_UPLOAD_TOKEN" \
-             --upload-file "$f.sha256" \
-             --retry 3 --retry-delay 5 --retry-all-errors \
-             "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$PACKAGE_NAME/$VERSION/$f.sha256" \
-             --fail-with-body
+        upload_checked "$f.sha256" "$f.sha256"
       done
     - |
       echo "Verifying uploads ..."
@@ -244,15 +257,20 @@ publish:windows:
         $VERSION = "snapshot$env:CI_PIPELINE_IID"
       }
     - |
+      # Uploads must fail the job loudly: curl exits 0 on a 3xx redirect
+      # even with --fail-with-body (work item #10), so the HTTP status is
+      # checked explicitly. Anything but 201 is a failed publication.
+      function Upload-Checked($src, $dest) {
+        $code = curl.exe -s -S --header "PRIVATE-TOKEN: $env:PACKAGE_UPLOAD_TOKEN" --upload-file "$src" --retry 3 --retry-delay 5 --retry-all-errors -o NUL -w '%{http_code}' "$env:CI_API_V4_URL/projects/$env:CI_PROJECT_ID/packages/generic/$env:PACKAGE_NAME/$env:VERSION/$dest"
+        if ($LASTEXITCODE -ne 0) { Write-Host "Upload failed: $src (curl exit $LASTEXITCODE)"; exit 1 }
+        if ("$code" -ne "201") { Write-Host "Upload failed: $src (HTTP $code)"; exit 1 }
+      }
       foreach ($f in @("jipipe-launcher-stable-win64.zip", "jipipe-launcher-stable-win64-installer.exe", "jipipe-volvox-launcher-win64.zip", "jipipe-volvox-launcher-win64-installer.exe")) {
         Write-Host "Uploading $f ..."
-        $url = "$env:CI_API_V4_URL/projects/$env:CI_PROJECT_ID/packages/generic/$env:PACKAGE_NAME/$VERSION/$f"
-        curl.exe --header "PRIVATE-TOKEN: $env:PACKAGE_UPLOAD_TOKEN" --upload-file "$f" --retry 3 --retry-delay 5 --retry-all-errors $url --fail-with-body
-        if ($LASTEXITCODE -ne 0) { Write-Host "Upload failed: $f (curl exit $LASTEXITCODE)"; exit 1 }
+        Upload-Checked $f $f
         $hash = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
         Set-Content -Path "${f}.sha256" -Value $hash -NoNewline
-        curl.exe --header "PRIVATE-TOKEN: $env:PACKAGE_UPLOAD_TOKEN" --upload-file "${f}.sha256" --retry 3 --retry-delay 5 --retry-all-errors "${url}.sha256" --fail-with-body
-        if ($LASTEXITCODE -ne 0) { Write-Host "Checksum upload failed: $f.sha256 (curl exit $LASTEXITCODE)"; exit 1 }
+        Upload-Checked "${f}.sha256" "${f}.sha256"
       }
   artifacts:
     paths:
@@ -284,19 +302,32 @@ publish:macos:
       fi
     - VERSION="${CI_COMMIT_TAG:-snapshot${CI_PIPELINE_IID}}"
     - |
+      # Uploads must fail the job loudly: curl exits 0 on a 3xx redirect
+      # even with --fail-with-body (work item #10), so the HTTP status is
+      # checked explicitly. Anything but 201 is a failed publication.
+      upload_checked() {
+        local src="$1" dest="$2" code exit_code
+        code=$(curl --silent --show-error \
+                 --header "PRIVATE-TOKEN: $PACKAGE_UPLOAD_TOKEN" \
+                 --upload-file "$src" \
+                 --retry 3 --retry-delay 5 --retry-all-errors \
+                 --output /dev/null --write-out '%{http_code}' \
+                 "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$PACKAGE_NAME/$VERSION/$dest")
+        exit_code=$?
+        if [ "$exit_code" -ne 0 ]; then
+          echo "Upload failed: $src (curl exit $exit_code)"
+          exit 1
+        fi
+        if [ "$code" != "201" ]; then
+          echo "Upload failed: $src (HTTP $code)"
+          exit 1
+        fi
+      }
       for f in jipipe-launcher-stable-macos.zip jipipe-volvox-launcher-macos.zip; do
         echo "Uploading $f ..."
-        curl --header "PRIVATE-TOKEN: $PACKAGE_UPLOAD_TOKEN" \
-             --upload-file "$f" \
-             --retry 3 --retry-delay 5 --retry-all-errors \
-             "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$PACKAGE_NAME/$VERSION/$f" \
-             --fail-with-body
+        upload_checked "$f" "$f"
         shasum -a 256 "$f" | awk '{print $1}' > "$f.sha256"
-        curl --header "PRIVATE-TOKEN: $PACKAGE_UPLOAD_TOKEN" \
-             --upload-file "$f.sha256" \
-             --retry 3 --retry-delay 5 --retry-all-errors \
-             "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$PACKAGE_NAME/$VERSION/$f.sha256" \
-             --fail-with-body
+        upload_checked "$f.sha256" "$f.sha256"
       done
   artifacts:
     paths:
