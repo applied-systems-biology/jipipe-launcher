@@ -10,6 +10,8 @@ use crate::channel;
 use crate::archive;
 use crate::config::{Config, PendingLauncherUpdate};
 use crate::download;
+use crate::instance;
+use crate::launcher;
 use crate::platform;
 use sha2::Digest;
 use std::path::{Path, PathBuf};
@@ -465,6 +467,32 @@ pub fn download_and_stage(
     let form = plan.form;
     let root = staging_root(plan, form);
 
+    // Sweep staging leftovers of earlier attempts: one directory per failed
+    // update piled up in the staging base on the user's machine (work item
+    // #9). The current attempt's root is never swept.
+    match form {
+        InstallForm::MacosBundle => {
+            if let Some(parent) = plan.target.parent() {
+                sweep_stale_staging(
+                    parent,
+                    ".jipipe-launcher-update-",
+                    &root,
+                    STALE_STAGING_MAX_AGE,
+                    std::time::SystemTime::now(),
+                );
+            }
+        }
+        InstallForm::Windows | InstallForm::LinuxAppImage | InstallForm::LinuxBinary => {
+            sweep_stale_staging(
+                &std::env::temp_dir(),
+                "jipipe-launcher-update-",
+                &root,
+                STALE_STAGING_MAX_AGE,
+                std::time::SystemTime::now(),
+            );
+        }
+    }
+
     // Best-effort removal of any leftovers from a previous attempt.
     cleanup_staging(&root);
     std::fs::create_dir_all(&root)
@@ -582,11 +610,190 @@ pub fn download_and_stage(
 }
 
 // ---------------------------------------------------------------------------
+// Work item #9: cooldown, diagnostics, sweep, parent-side child watch
+// ---------------------------------------------------------------------------
+
+/// The current time as Unix-epoch seconds.
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// True while the retry cooldown recorded in `config` still blocks a new
+/// self-update attempt at `now_unix`. Absent or expired → allowed. The
+/// cooldown is deliberately NOT a gate on the JIPipe flow — it only skips the
+/// launcher's own update silently (Global Constraint 6).
+pub fn in_cooldown_at(config: &Config, now_unix: i64) -> bool {
+    config
+        .launcher_update_retry_after
+        .map(|until| until > now_unix)
+        .unwrap_or(false)
+}
+
+/// Records the retry cooldown (`now_unix + UPDATE_RETRY_COOLDOWN_SECS`) in the
+/// settings file at `path`. Called by the `--self-update` child after a failed
+/// apply; whatever else the config carries (notably the pending flag restored
+/// by [`perform_update`]) is preserved.
+pub fn set_retry_after(settings: &Path, now_unix: i64) -> Result<(), String> {
+    let mut config = Config::load_from(settings);
+    config.launcher_update_retry_after = Some(now_unix + UPDATE_RETRY_COOLDOWN_SECS);
+    config
+        .save_to(settings)
+        .map_err(|e| format!("Failed to save the retry cooldown to {:?}: {}", settings, e))
+}
+
+/// Clears the retry cooldown in the settings file at `path`. Called after a
+/// successful apply; a no-op when no cooldown is recorded.
+pub fn clear_retry_after(settings: &Path) -> Result<(), String> {
+    let mut config = Config::load_from(settings);
+    if config.launcher_update_retry_after.is_none() {
+        return Ok(());
+    }
+    config.launcher_update_retry_after = None;
+    config
+        .save_to(settings)
+        .map_err(|e| format!("Failed to clear the retry cooldown in {:?}: {}", settings, e))
+}
+
+/// Removes staging directories of earlier update attempts under `base`: names
+/// starting with `prefix`, directories only, older than `max_age`, never
+/// `keep` (the current attempt's root). Failures are ignored — a leftover is
+/// litter, never a blocker (work item #9: one such directory per failed
+/// attempt piled up in the user's `%TEMP%`).
+pub fn sweep_stale_staging(
+    base: &Path,
+    prefix: &str,
+    keep: &Path,
+    max_age: Duration,
+    now: std::time::SystemTime,
+) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep || !path.is_dir() {
+            continue;
+        }
+        if !entry.file_name().to_string_lossy().starts_with(prefix) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .map(|age| age >= max_age)
+            .unwrap_or(false);
+        if stale {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// The log file for self-update attempts, next to `settings.json`. Both the
+/// parent and the `--self-update` child append here: the child's stderr is
+/// nulled by design and a Windows GUI build has no console at all, so without
+/// this file a failed update leaves no trace on the user's machine — exactly
+/// why work item #9's failure could not be diagnosed after the fact.
+pub fn self_update_log_path() -> PathBuf {
+    platform::data_dir().join("self-update.log")
+}
+
+/// Appends one timestamped line to [`self_update_log_path`]; best-effort (a
+/// failing log must never fail the update flow it documents).
+pub fn append_self_update_log(line: &str) {
+    append_log_line_at(
+        &self_update_log_path(),
+        MAX_LOG_BYTES,
+        now_unix(),
+        std::process::id(),
+        line,
+    );
+}
+
+/// The testable core of [`append_self_update_log`]: appends
+/// `[<unix time> <pid>] <line>` to `path`, starting a fresh file once the
+/// existing one grew past `max_bytes`.
+fn append_log_line_at(path: &Path, max_bytes: u64, now_unix: i64, pid: u32, line: &str) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() > max_bytes {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "[{} {}] {}", now_unix, pid, line);
+    }
+}
+
+/// Watches `child` for up to `wait` and returns its exit status when it
+/// terminates inside the window, `None` when it is still running (the normal
+/// case: the child is waiting for this process to exit) or cannot be waited
+/// on. Never blocks longer than `wait`.
+pub fn wait_child_early_exit(
+    child: &mut std::process::Child,
+    wait: Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // `--self-update` child: wait for the parent, replace, relaunch (Tasks 5/6)
 // ---------------------------------------------------------------------------
 
 /// How long the update poll interval is when waiting for the parent to die.
 const PARENT_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// How long the `--self-update` child, after a failed update, waits for a
+/// possibly-still-exiting parent before deciding who launches JIPipe (see
+/// [`rescue_launch`]).
+const RESCUE_PARENT_WAIT: Duration = Duration::from_secs(10);
+
+/// How long the parent watches a freshly spawned `--self-update` child before
+/// exiting. A child that dies inside this window never got to run its apply
+/// step (it is still waiting for this very process) — most plausibly killed
+/// by antivirus right after spawn — so the parent stays alive, shows the
+/// failure and continues the JIPipe flow instead of leaving the user with
+/// nothing (work item #9).
+pub const CHILD_EARLY_EXIT_WAIT: Duration = Duration::from_secs(2);
+
+/// Cooldown between launcher-update *apply* failures, in seconds. The apply
+/// runs after the parent exited, so its failure is invisible to the user and
+/// a next launch would instantly re-download into the same locked target;
+/// the cooldown turns that into one bounded retry per hour while still
+/// keeping the update available (work item #9).
+pub const UPDATE_RETRY_COOLDOWN_SECS: i64 = 3600;
+
+/// Inter-attempt delays (ms) of the Windows replace. Antivirus and indexer
+/// locks are transient — a single `MoveFileExW` turning one of them into a
+/// permanently failed update is what work item #9 is about.
+#[cfg(windows)]
+const WINDOWS_APPLY_RETRY_DELAYS_MS: &[u64] = &[250, 500, 1000, 2000, 2000, 2000, 2000];
+
+/// Staging directories older than this are leftovers from failed attempts
+/// (the pending-flag cleanup only ever sees the *current* one) and are swept.
+const STALE_STAGING_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+
+/// Upper bound for `self-update.log`; once the file grows past it, the next
+/// line starts a fresh file. Best-effort diagnostics, not an audit log.
+pub const MAX_LOG_BYTES: u64 = 256 * 1024;
 
 /// Waits until the process with `pid` no longer exists, or until `timeout`
 /// elapses.
@@ -748,35 +955,116 @@ fn tmp_path_for(target: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// `Windows`: `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`.
+/// Calls `try_once`, retrying through failures with the given inter-attempt
+/// delays (milliseconds). The first attempt runs immediately; an empty
+/// `delays_ms` means exactly one attempt. Returns the last error.
+fn retry_until_ok(
+    mut try_once: impl FnMut() -> Result<(), String>,
+    delays_ms: &[u64],
+) -> Result<(), String> {
+    let mut last_err = match try_once() {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    for &ms in delays_ms {
+        std::thread::sleep(Duration::from_millis(ms));
+        match try_once() {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// The sibling file the Windows replace copies the staged exe into before
+/// renaming it over the target: `<target>.updating-<pid>`, i.e. always on the
+/// target's filesystem.
+fn updating_sibling_path(target: &Path) -> PathBuf {
+    let mut name = target.as_os_str().to_os_string();
+    name.push(format!(".updating-{}", std::process::id()));
+    PathBuf::from(name)
+}
+
+/// Removes `<target>.updating-*` leftovers of earlier attempts (a killed
+/// child cannot clean up its own copy). Best-effort; the target itself and
+/// unrelated files are never touched.
+fn remove_stale_updating_siblings(target: &Path) {
+    let Some(parent) = target.parent() else {
+        return;
+    };
+    let Some(file_name) = target.file_name() else {
+        return;
+    };
+    let prefix = format!("{}.updating-", file_name.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// `Windows`: copy the staged exe to a sibling of the target, then
+/// `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` with retries.
 ///
-/// The parent launcher is dead by the time this runs; if a *second* launcher
-/// instance still holds the file, the call fails and the caller surfaces the
-/// error (Review Focus #4).
+/// Two resilience rules (work item #9). First, the child copies instead of
+/// moving its own image: a copy only reads it (fine even when it is locked as
+/// the running image) and crosses volume boundaries, where a move of a
+/// running executable is copy+delete and the delete fails with
+/// `ACCESS_DENIED`. The final rename always stays on the target's filesystem
+/// because the sibling sits next to the target. Second, the replace retries
+/// through transient locks (antivirus scanning the freshly extracted exe, a
+/// second launcher instance, the parent's exit not fully released yet)
+/// instead of failing the whole update on the first `ACCESS_DENIED`.
+///
+/// The parent launcher is dead by the time this runs (see
+/// [`perform_update`]); if a lock survives all retries, the error surfaces
+/// through the caller's failure path, which keeps the update retryable.
 #[cfg(windows)]
 fn apply_windows(staged: &Path, target: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
+    let sibling = updating_sibling_path(target);
+    remove_stale_updating_siblings(target);
 
-    fn wide(p: &Path) -> Vec<u16> {
-        p.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
+    std::fs::copy(staged, &sibling)
+        .map_err(|e| format!("Failed to copy {:?} to {:?}: {}", staged, sibling, e))?;
 
-    let src = wide(staged);
-    let dst = wide(target);
-    let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
-    if ok == 0 {
-        return Err(format!(
-            "Failed to replace {:?} with {:?}: {}",
-            target,
-            staged,
-            std::io::Error::last_os_error()
-        ));
+    let result = retry_until_ok(
+        || {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
+
+            fn wide(p: &Path) -> Vec<u16> {
+                p.as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect()
+            }
+
+            let src = wide(&sibling);
+            let dst = wide(target);
+            let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+            if ok == 0 {
+                return Err(format!(
+                    "Failed to replace {:?} with {:?}: {}",
+                    target,
+                    sibling,
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(())
+        },
+        WINDOWS_APPLY_RETRY_DELAYS_MS,
+    );
+
+    if result.is_err() {
+        // Do not leave the copy behind on a final failure; a crashed child's
+        // copy is removed by the next attempt (see
+        // [`remove_stale_updating_siblings`]).
+        let _ = std::fs::remove_file(&sibling);
     }
-    Ok(())
+    result
 }
 
 /// `MacosBundle`: swap the bundle directory aside, move the new one in,
@@ -913,8 +1201,63 @@ pub fn relaunch(new_bin: &Path, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// The body of the `--self-update` child process (Task 6's `main` dispatch
-/// calls this and never returns).
+/// The launch mode the relaunch argv asks for (`--mode jipipe|imagej`),
+/// defaulting to JIPipe — mirrors `main.rs`'s `detect_mode` without the
+/// argv[0] heuristic: what the *user* launched is decided by the original
+/// argv, not by the child's own (staged) image name.
+fn relaunch_mode(relaunch_args: &[String]) -> platform::LaunchMode {
+    for (i, arg) in relaunch_args.iter().enumerate() {
+        if arg == "--mode" {
+            if let Some(value) = relaunch_args.get(i + 1) {
+                match value.to_lowercase().as_str() {
+                    "imagej" => return platform::LaunchMode::Imagej,
+                    "jipipe" => return platform::LaunchMode::Jipipe,
+                    _ => {}
+                }
+            }
+        }
+    }
+    platform::LaunchMode::Jipipe
+}
+
+/// The failure rescue: start the installed JIPipe snapshot directly, so a
+/// failed update never leaves the user without a launch (work item #9: "it
+/// should still launch"). Deliberately NOT a relaunch of the old launcher:
+/// parents in the field predate the retry cooldown and would immediately
+/// re-attempt the failed update — an endless download/fail/window-flash
+/// loop. The mode comes from the original argv so an ImageJ launch stays an
+/// ImageJ launch.
+fn fallback_launch(relaunch_args: &[String]) -> Result<(), String> {
+    launcher::launch_in(&instance::get_instance_dir(), relaunch_mode(relaunch_args))
+}
+
+/// Runs the fallback launch, but only once the parent is really gone.
+///
+/// Division of labor (work item #9): whoever survives, launches JIPipe. A
+/// still-running parent observed the child's early exit and continues the
+/// JIPipe flow itself — launching here too would start JIPipe twice. The
+/// wait first gives a parent that is merely *exiting* (it called
+/// `std::process::exit` right after spawning this child) time to finish, so
+/// the "alive" check is not a race with a millisecond-wide window.
+fn rescue_launch(
+    parent_pid: u32,
+    relaunch_args: &[String],
+    fallback: &mut dyn FnMut(&[String]) -> Result<(), String>,
+    wait: Duration,
+) {
+    wait_for_parent(parent_pid, wait);
+    if process_is_alive(parent_pid) {
+        append_self_update_log("child: parent still alive; leaving the launch to it");
+        return;
+    }
+    match fallback(relaunch_args) {
+        Ok(()) => append_self_update_log("child: fallback launched the installed snapshot"),
+        Err(e) => append_self_update_log(&format!("child: fallback launch failed: {}", e)),
+    }
+}
+
+/// The body of the `--self-update` child process (the production dispatch is
+/// [`run_child`]).
 ///
 /// The child **is the staged (new) binary** (final review C2): it already
 /// runs the update's code, so it replaces the original target with its own
@@ -923,41 +1266,81 @@ pub fn relaunch(new_bin: &Path, args: &[String]) -> Result<(), String> {
 /// `--target`, `--staging` and the install form (detected on this same
 /// machine, so it agrees with the parent's `plan.form`).
 ///
-/// Failure is reported on stderr and exits non-zero; the restored pending
-/// flag means the next normal launch retries the update. **No GUI is ever
-/// created in child mode.**
+/// **No GUI is ever created in child mode.** Every failure path ends in the
+/// same rescue: record the outcome in the self-update log, keep the update
+/// retryable (pending flag restored / cooldown set on apply failure), and —
+/// once the parent is gone — start the installed snapshot so the user's
+/// original action is never lost (work item #9). The spawned-process calls
+/// are injected (`relaunch`, `fallback`) so tests can observe both rescue
+/// paths without ever starting a real launcher or JIPipe (Task 5 test
+/// ruling); [`run_child`] wires in the production implementations.
+///
+/// Returns the process exit code instead of exiting.
+fn run_child_body(
+    settings: &Path,
+    target: &Path,
+    staging: &Path,
+    parent_pid: u32,
+    relaunch_args: &[String],
+    relaunch: &mut dyn FnMut(&Path, &[String]) -> Result<(), String>,
+    fallback: &mut dyn FnMut(&[String]) -> Result<(), String>,
+) -> i32 {
+    let form = detect_form();
+    let source = staged_source(form, staging);
+    append_self_update_log(&format!(
+        "child: start target={} staging={}",
+        target.display(),
+        staging.display()
+    ));
+
+    match perform_update(settings, &source, target, form, staging, parent_pid) {
+        Err(e) => {
+            append_self_update_log(&format!("child: apply failed: {}", e));
+            // The apply failed: keep the update retryable (perform_update
+            // restored the pending flag) and cool the next attempt down so
+            // the relaunched flow does not instantly re-download into the
+            // same lock.
+            let _ = set_retry_after(settings, now_unix());
+            rescue_launch(parent_pid, relaunch_args, fallback, RESCUE_PARENT_WAIT);
+            1
+        }
+        Ok(new_bin) => {
+            let _ = clear_retry_after(settings);
+            append_self_update_log(&format!(
+                "child: applied update to {}",
+                new_bin.display()
+            ));
+            match relaunch(&new_bin, relaunch_args) {
+                Ok(()) => 0,
+                Err(e) => {
+                    append_self_update_log(&format!("child: relaunch failed: {}", e));
+                    rescue_launch(parent_pid, relaunch_args, fallback, RESCUE_PARENT_WAIT);
+                    1
+                }
+            }
+        }
+    }
+}
+
+/// The production `--self-update` child entry point: wires [`run_child_body`]
+/// to the real settings path and process spawning, then exits with the
+/// body's exit code. Never returns.
 pub fn run_child(
     target: &Path,
     staging: &Path,
     parent_pid: u32,
     relaunch_args: &[String],
 ) -> ! {
-    let form = detect_form();
-    let source = staged_source(form, staging);
-
-    if let Err(e) = perform_update(
+    let code = run_child_body(
         &platform::config_path(),
-        &source,
         target,
-        form,
         staging,
         parent_pid,
-    ) {
-        eprintln!("self-update failed: {}", e);
-        std::process::exit(1);
-    }
-
-    // The relaunch target is the installed binary; on macOS the `--target` is
-    // the bundle directory, so descend into the inner binary.
-    let new_bin = match form {
-        InstallForm::MacosBundle => target.join("Contents/MacOS/jipipe-launcher"),
-        _ => target.to_path_buf(),
-    };
-    if let Err(e) = relaunch(&new_bin, relaunch_args) {
-        eprintln!("self-update: {}", e);
-        std::process::exit(1);
-    }
-    std::process::exit(0);
+        relaunch_args,
+        &mut |bin, args| relaunch(bin, args),
+        &mut fallback_launch,
+    );
+    std::process::exit(code)
 }
 
 #[cfg(test)]
@@ -1951,5 +2334,380 @@ mod tests {
                 .join("Contents/MacOS")
                 .join(channel::MACOS_EXE_NAME)
         );
+    }
+
+    // --- Work item #9: Windows lock resilience + failure rescue ------------
+
+    /// A pid that is guaranteed dead *and reaped*, so both `wait_for_parent`
+    /// and `process_is_alive` report it gone immediately.
+    #[cfg(unix)]
+    fn dead_pid() -> u32 {
+        let mut child = Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    #[test]
+    fn cooldown_blocks_only_within_its_window() {
+        let mut config = Config::default();
+        assert!(!in_cooldown_at(&config, 1_000), "no cooldown recorded → allowed");
+        config.launcher_update_retry_after = Some(1_500);
+        assert!(in_cooldown_at(&config, 1_000), "before the deadline → blocked");
+        assert!(!in_cooldown_at(&config, 1_500), "at the deadline → expired");
+        assert!(!in_cooldown_at(&config, 1_501), "after the deadline → allowed");
+    }
+
+    #[test]
+    fn retry_after_set_and_clear_persist() {
+        let dir = scratch("retry-after");
+        let settings = dir.join("settings.json");
+
+        set_retry_after(&settings, 5_000).unwrap();
+        let config = Config::load_from(&settings);
+        assert_eq!(
+            config.launcher_update_retry_after,
+            Some(5_000 + UPDATE_RETRY_COOLDOWN_SECS),
+            "the deadline is now + the cooldown"
+        );
+        // The pending flag (restored by perform_update before this) survives.
+        assert!(config.pending_launcher_update.is_none());
+
+        clear_retry_after(&settings).unwrap();
+        assert!(Config::load_from(&settings).launcher_update_retry_after.is_none());
+        // Clearing without a deadline recorded is a no-op, not an error.
+        clear_retry_after(&settings).unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_until_ok_retries_through_transient_failures() {
+        let mut attempts = 0u32;
+        let result = retry_until_ok(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(format!("locked ({})", attempts))
+                } else {
+                    Ok(())
+                }
+            },
+            &[1, 1],
+        );
+        assert!(result.is_ok(), "the third attempt must succeed");
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn retry_until_ok_gives_up_after_the_last_delay() {
+        let mut attempts = 0u32;
+        let result = retry_until_ok(
+            || {
+                attempts += 1;
+                Err("locked".to_string())
+            },
+            &[1, 2],
+        );
+        assert!(result.is_err(), "all attempts failed → the last error");
+        assert_eq!(attempts, 3, "one attempt plus one per delay");
+        assert_eq!(result.unwrap_err(), "locked");
+    }
+
+    #[test]
+    fn updating_sibling_sits_next_to_target_and_stale_ones_are_swept() {
+        let dir = scratch("updating-sibling");
+        let target = touch(&dir, "jipipe-launcher-win64.exe");
+
+        let sibling = updating_sibling_path(&target);
+        assert_eq!(sibling.parent(), Some(dir.as_path()));
+        assert!(
+            sibling
+                .to_string_lossy()
+                .starts_with(&format!("{}.updating-", target.to_string_lossy())),
+            "the sibling must be named <target>.updating-<pid>, got {:?}",
+            sibling
+        );
+
+        // A leftover sibling from an earlier crashed attempt is removed; the
+        // target itself and unrelated files are never touched.
+        let stale = dir.join("jipipe-launcher-win64.exe.updating-99999");
+        fs::write(&stale, b"leftover").unwrap();
+        fs::write(dir.join("unrelated.txt"), b"keep").unwrap();
+        remove_stale_updating_siblings(&target);
+        assert!(!stale.exists(), "stale siblings must be removed");
+        assert!(target.exists(), "the target is never removed");
+        assert!(dir.join("unrelated.txt").exists(), "unrelated files stay");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_removes_old_staging_dirs_but_keeps_current_and_foreign() {
+        let base = scratch("sweep");
+        let stale = base.join("jipipe-launcher-update-1.0.0-111");
+        let fresh = base.join("jipipe-launcher-update-2.0.0-222");
+        let keep = base.join("jipipe-launcher-update-3.0.0-333");
+        let foreign = base.join("unrelated-dir");
+        for d in [&stale, &fresh, &keep, &foreign] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(stale.join("artifact.zip"), b"x").unwrap();
+        fs::write(keep.join("artifact.zip"), b"x").unwrap();
+
+        // `now` far in the future makes every directory look old, but the
+        // current attempt's root (`keep`) is spared regardless of age.
+        let far_future = std::time::SystemTime::now() + Duration::from_secs(48 * 3600);
+        sweep_stale_staging(
+            &base,
+            "jipipe-launcher-update-",
+            &keep,
+            Duration::from_secs(24 * 3600),
+            far_future,
+        );
+
+        assert!(!stale.exists(), "old staging dirs must be removed");
+        assert!(!fresh.exists(), "everything older than max_age goes");
+        assert!(keep.exists(), "the current staging root is never removed");
+        assert!(foreign.exists(), "unrelated directories are never touched");
+
+        // Directories with fresh mtimes survive a 24 h sweep.
+        let base2 = scratch("sweep-fresh");
+        let d2 = base2.join("jipipe-launcher-update-9.9.9-1");
+        fs::create_dir_all(&d2).unwrap();
+        sweep_stale_staging(
+            &base2,
+            "jipipe-launcher-update-",
+            &base2.join("none"),
+            Duration::from_secs(24 * 3600),
+            std::time::SystemTime::now(),
+        );
+        assert!(d2.exists(), "fresh staging dirs are not swept");
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&base2);
+    }
+
+    #[test]
+    fn self_update_log_appends_and_truncates() {
+        let dir = scratch("log");
+        let log = dir.join("self-update.log");
+
+        append_log_line_at(&log, 1024, 100, 7, "first");
+        append_log_line_at(&log, 1024, 101, 7, "second");
+        let content = fs::read_to_string(&log).unwrap();
+        assert_eq!(content.lines().count(), 2, "each call appends one line");
+        assert!(content.contains("[100 7] first"));
+        assert!(content.contains("[101 7] second"));
+
+        // A line appended once the file is already past the cap truncates the
+        // file; the newest line always survives.
+        append_log_line_at(&log, 16, 102, 7, "this line pushes the file past the cap");
+        let size_after = fs::metadata(&log).unwrap().len();
+        assert!(
+            size_after <= 16 + 128,
+            "the log must be truncated once past the cap, got {} bytes",
+            size_after
+        );
+        let content = fs::read_to_string(&log).unwrap();
+        assert!(content.contains("past the cap"), "the newest line must survive");
+        assert!(!content.contains("[100 7] first"), "old content is dropped");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relaunch_mode_parses_the_mode_flag() {
+        let s = |v: &str| v.to_string();
+        assert_eq!(relaunch_mode(&[]), platform::LaunchMode::Jipipe);
+        assert_eq!(relaunch_mode(&[s("--mode"), s("jipipe")]), platform::LaunchMode::Jipipe);
+        assert_eq!(relaunch_mode(&[s("--mode"), s("IMAGEJ")]), platform::LaunchMode::Imagej);
+        assert_eq!(relaunch_mode(&[s("--mode"), s("bogus")]), platform::LaunchMode::Jipipe);
+        assert_eq!(
+            relaunch_mode(&[s("unrelated"), s("--mode"), s("imagej")]),
+            platform::LaunchMode::Imagej
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn early_exit_watch_reports_exited_children_only() {
+        let mut fast = Command::new("/bin/sh").arg("-c").arg("exit 3").spawn().unwrap();
+        let status = wait_child_early_exit(&mut fast, Duration::from_secs(5))
+            .expect("an exited child must be reported");
+        assert!(!status.success(), "exit 3 is a failure");
+        let _ = fast.wait();
+
+        let mut slow = Command::new("/bin/sh").arg("-c").arg("sleep 30").spawn().unwrap();
+        assert!(
+            wait_child_early_exit(&mut slow, Duration::from_millis(150)).is_none(),
+            "a still-running child is not an early exit"
+        );
+        let _ = slow.kill();
+        let _ = slow.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_body_apply_failure_sets_cooldown_and_launches_snapshot() {
+        // The core of work item #9: when the apply fails after the handoff,
+        // the child must (a) record the retry cooldown and (b) launch the
+        // installed snapshot so the user is never left windowless.
+        let dir = scratch("child-apply-fail");
+        let settings = dir.join("settings.json");
+        let staging = dir.join("staging"); // empty: the staged binary is missing → apply fails
+        fs::create_dir_all(&staging).unwrap();
+        let target = touch(&dir, "launcher-old");
+        let args = vec!["--mode".to_string(), "jipipe".to_string()];
+
+        let mut fallback_calls: Vec<Vec<String>> = Vec::new();
+        let code = run_child_body(
+            &settings,
+            &target,
+            &staging,
+            dead_pid(),
+            &args,
+            &mut |_, _| panic!("relaunch must not run when the apply failed"),
+            &mut |a| {
+                fallback_calls.push(a.to_vec());
+                Ok(())
+            },
+        );
+
+        assert_eq!(code, 1, "the apply failed → non-zero exit");
+        assert_eq!(
+            fallback_calls,
+            vec![args],
+            "the failure must rescue the launch via the fallback"
+        );
+        let config = Config::load_from(&settings);
+        let cooldown = config
+            .launcher_update_retry_after
+            .expect("an apply failure must set the retry cooldown");
+        assert!(cooldown > now_unix(), "the deadline must be in the future");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_body_success_relaunches_new_target_and_clears_cooldown() {
+        let dir = scratch("child-success");
+        let settings = dir.join("settings.json");
+        let staging = dir.join("staging");
+        let extract = staging.join("extract");
+        fs::create_dir_all(&extract).unwrap();
+        // The staged binary the LinuxBinary apply renames over the target.
+        let _staged = touch(&extract, channel::LINUX_EXE_NAME);
+        let target = touch(&dir, "launcher-old");
+        // A cooldown left over from an earlier failure: success must clear it.
+        let mut cfg = Config::default();
+        cfg.launcher_update_retry_after = Some(now_unix() + 999);
+        cfg.save_to(&settings).unwrap();
+        let args: Vec<String> = Vec::new();
+
+        let mut relaunch_calls: Vec<(PathBuf, Vec<String>)> = Vec::new();
+        let code = run_child_body(
+            &settings,
+            &target,
+            &staging,
+            dead_pid(),
+            &args,
+            &mut |bin, a| {
+                relaunch_calls.push((bin.to_path_buf(), a.to_vec()));
+                Ok(())
+            },
+            &mut |_| panic!("the fallback must not run when the update applied"),
+        );
+
+        assert_eq!(code, 0);
+        assert_eq!(
+            relaunch_calls,
+            vec![(target, args)],
+            "the freshly installed binary is relaunched with the original args"
+        );
+        assert!(
+            Config::load_from(&settings).launcher_update_retry_after.is_none(),
+            "a successful apply clears the cooldown"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_body_relaunch_failure_launches_snapshot_without_cooldown() {
+        // The update applied but the relaunched launcher could not be started:
+        // rescue the launch, but do NOT cool down — the update itself worked
+        // and the next launch runs the new version.
+        let dir = scratch("child-relaunch-fail");
+        let settings = dir.join("settings.json");
+        let staging = dir.join("staging");
+        let extract = staging.join("extract");
+        fs::create_dir_all(&extract).unwrap();
+        let _staged = touch(&extract, channel::LINUX_EXE_NAME);
+        let target = touch(&dir, "launcher-old");
+        let args = vec!["--mode".to_string(), "imagej".to_string()];
+
+        let mut fallback_calls: Vec<Vec<String>> = Vec::new();
+        let code = run_child_body(
+            &settings,
+            &target,
+            &staging,
+            dead_pid(),
+            &args,
+            &mut |_, _| Err("spawn failed".to_string()),
+            &mut |a| {
+                fallback_calls.push(a.to_vec());
+                Ok(())
+            },
+        );
+
+        assert_eq!(code, 1);
+        assert_eq!(fallback_calls, vec![args], "the relaunch failure must rescue the launch");
+        assert!(
+            Config::load_from(&settings).launcher_update_retry_after.is_none(),
+            "a successful apply must not set the cooldown"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rescue_launch_skips_fallback_while_parent_alive() {
+        // A parent that is still alive observed the child's early exit and
+        // runs the JIPipe flow itself; the child must not launch the snapshot
+        // too (that would start JIPipe twice).
+        let mut sleeper = Command::new("/bin/sh").arg("-c").arg("sleep 30").spawn().unwrap();
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        rescue_launch(
+            sleeper.id(),
+            &[],
+            &mut |a| {
+                calls.push(a.to_vec());
+                Ok(())
+            },
+            Duration::from_millis(150),
+        );
+        assert!(calls.is_empty(), "a live parent owns the launch");
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rescue_launch_runs_fallback_when_parent_dead() {
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        rescue_launch(
+            dead_pid(),
+            &["--mode".to_string(), "jipipe".to_string()],
+            &mut |a| {
+                calls.push(a.to_vec());
+                Ok(())
+            },
+            Duration::from_secs(5),
+        );
+        assert_eq!(calls.len(), 1, "a dead parent means the child self-rescues");
     }
 }

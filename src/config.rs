@@ -32,6 +32,14 @@ pub struct Config {
     /// empty, so configs written before this field keep working.
     #[serde(default)]
     pub skipped_versions: Vec<String>,
+    /// Unix-epoch seconds before which the launcher must not re-attempt the
+    /// launcher self-update. Set by the `--self-update` child after a failed
+    /// apply — the one failure the user cannot see (the parent has already
+    /// exited), where an immediate retry on the next launch would churn a
+    /// fresh download into the same locked target. Absent or expired →
+    /// attempts allowed; it is a cooldown, never a gate (work item #9).
+    #[serde(default)]
+    pub launcher_update_retry_after: Option<i64>,
 }
 
 fn default_auto_update() -> bool {
@@ -52,6 +60,7 @@ impl Default for Config {
             pending_launcher_update: None,
             auto_update: default_auto_update(),
             skipped_versions: Vec::new(),
+            launcher_update_retry_after: None,
         }
     }
 }
@@ -198,6 +207,23 @@ mod tests {
         let json = r#"{"api_base_url":"https://jipipe.hki-jena.de"}"#;
         let config: Config = serde_json::from_str(json).unwrap();
         assert!(config.pending_launcher_update.is_none());
+    }
+
+    #[test]
+    fn config_without_retry_after_key_deserializes() {
+        // Files written before the retry cooldown (≤ 2.1.3) have no such key.
+        let json = r#"{"api_base_url":"https://jipipe.hki-jena.de"}"#;
+        let config: Config = serde_json::from_str(json).unwrap();
+        assert!(config.launcher_update_retry_after.is_none());
+    }
+
+    #[test]
+    fn retry_after_round_trips() {
+        let mut config = Config::default();
+        config.launcher_update_retry_after = Some(1_800_000_000);
+        let json = serde_json::to_string(&config).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.launcher_update_retry_after, Some(1_800_000_000));
     }
 
     #[test]

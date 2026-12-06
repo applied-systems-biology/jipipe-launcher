@@ -1352,6 +1352,18 @@ fn spawn_worker(
                             self_update::UpdateAction::Proceed(plan) => plan,
                             _ => return,
                         };
+                    // A recent apply failure cools the update down: the apply
+                    // runs after this process exited, so its failure is
+                    // invisible to the user and an instant retry would churn
+                    // a fresh download into the same locked target. Silent
+                    // skip (Global Constraint 6); retried once the cooldown
+                    // expires (work item #9).
+                    if self_update::in_cooldown_at(&config, self_update::now_unix()) {
+                        self_update::append_self_update_log(
+                            "parent: self-update skipped (retry cooldown)",
+                        );
+                        return;
+                    }
                     send_progress(
                         tx,
                         ctx,
@@ -1433,8 +1445,56 @@ fn spawn_worker(
                                 .stderr(std::process::Stdio::null())
                                 .spawn()
                             {
-                                Ok(_) => std::process::exit(0),
-                                Err(e) => Some(format!("Failed to start launcher update: {}", e)),
+                                Ok(mut child) => {
+                                    self_update::append_self_update_log(&format!(
+                                        "parent: handed the update to the --self-update child (pid {})",
+                                        child.id()
+                                    ));
+                                    match self_update::wait_child_early_exit(
+                                        &mut child,
+                                        self_update::CHILD_EARLY_EXIT_WAIT,
+                                    ) {
+                                        // Still running (the normal case): the
+                                        // child takes over — it replaces the
+                                        // target once this process is gone and
+                                        // relaunches; its rescue path covers
+                                        // later failures. Exit so the target
+                                        // file is unlocked.
+                                        None => std::process::exit(0),
+                                        // The child finished successfully
+                                        // within the watch window.
+                                        Some(status) if status.success() => std::process::exit(0),
+                                        // The child died before it could wait
+                                        // for this process — most plausibly
+                                        // killed by antivirus right after
+                                        // spawn. Stay alive: show the failure
+                                        // and continue the JIPipe flow below
+                                        // (the child is past its own rescue —
+                                        // it only launches the snapshot once
+                                        // this process is gone — so nothing
+                                        // is started twice). The update
+                                        // retries on a future launch.
+                                        Some(status) => {
+                                            self_update::append_self_update_log(&format!(
+                                                "parent: --self-update child exited early: {}",
+                                                status
+                                            ));
+                                            Some(format!(
+                                                "Launcher update exited before completing ({}). \
+                                                 JIPipe will start anyway; the update is \
+                                                 retried on the next launch.",
+                                                status
+                                            ))
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    self_update::append_self_update_log(&format!(
+                                        "parent: failed to spawn the --self-update child: {}",
+                                        e
+                                    ));
+                                    Some(format!("Failed to start launcher update: {}", e))
+                                }
                             }
                         }
                         Err(e) => Some(format!("Launcher update failed: {}", e)),

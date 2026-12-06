@@ -419,3 +419,68 @@ cannot verify:
   copies update on next install or manually).
 - A second concurrently running launcher instance blocks the Windows replace
   (reported via the pending-flag error screen on next launch).
+
+## Amendments (work item #9, 2026-12-02): Windows lock resilience + failure rescue
+
+Field evidence (a user launcher stuck 2.1.1 → 2.1.3 across nine update
+attempts, the staged exe vanishing from the folder recorded in
+settings.json) exposed two holes in this design, both in the post-handoff
+phase where the parent has already exited:
+
+1. **A failed apply left the user with nothing.** The failure table says
+   "child restores the pending flag and exits non-zero" — but the transient
+   failure screen of requirement 5 lives in the *parent*, which is gone by
+   then. A locked target file (antivirus, a second launcher instance) or a
+   child killed right after spawn (quarantine) meant the window closed and
+   nothing ever launched: the user's original JIPipe launch was lost.
+2. **The failure was invisible, unbounded and undiagnosable.** The child's
+   stderr is nulled (and a Windows GUI build has no console), so the nine
+   attempts left no trace; the pending flag re-triggered the update on
+   every launch, re-downloading 3 MB into the same lock each time; every
+   failed attempt littered the staging base with a never-cleaned directory.
+
+Amendments (launcher only; the CMS/CI parts of this spec are unaffected):
+
+- **Whoever survives, launches JIPipe.** The `--self-update` child, on any
+  failure after the handoff (apply failure, or a failed relaunch of the new
+  binary), waits out the parent's exit and then starts the installed JIPipe
+  snapshot directly (`launcher::launch_in`, mode parsed from the original
+  argv). It deliberately does **not** relaunch the old launcher: parents in
+  the field predate the cooldown below and would instantly re-attempt the
+  failed update — an endless download/fail/window-flash loop. Conversely,
+  the parent now watches the freshly spawned child for 2 s
+  (`CHILD_EARLY_EXIT_WAIT`): a child that dies inside that window cannot
+  have started its apply (it waits for the parent first), so the parent
+  stays alive, shows the transient failure screen and continues the JIPipe
+  flow itself. The child skips its own rescue while the parent is alive,
+  so JIPipe is never started twice.
+- **The Windows replace is copy-then-rename with retries.** The child
+  copies the staged exe to a `<target>.updating-<pid>` sibling of the
+  target — a copy only reads the child's own (possibly locked) image and
+  may cross volume boundaries where a move of a running executable is
+  copy+delete and fails — and then `MoveFileExW`s the sibling over the
+  target with inter-attempt delays summing to ~10 s, riding out transient
+  locks. The final rename always stays on the target's filesystem because
+  the sibling sits next to the target. Stale siblings are removed before
+  the copy; a copy left behind by a killed child is removed by the next
+  attempt.
+- **Apply failures cool the update down.** The child records
+  `launcher_update_retry_after` (now + 1 h) in settings.json after a failed
+  apply and clears it after a successful one. The parent's update decision
+  skips silently while the cooldown is active (Global Constraint 6). The
+  pending flag remains what it was: a diagnostic and cleanup trigger,
+  never a gate.
+- **Self-update attempts are logged** to `self-update.log` next to
+  settings.json (one timestamped line per attempt/step, best-effort,
+  truncated at 256 KiB), by parent and child both.
+- **Staging leftovers are swept**: `download_and_stage` removes staging
+  directories with the updater's name prefix that are older than 24 h
+  (the current attempt's root excepted).
+
+Known-limitations update: a second concurrently running launcher instance
+still blocks the Windows replace — short overlaps are now ridden out by
+the retry delays, a long-lived second instance fails the update after the
+retry window and cools the update down for an hour instead of re-failing
+on every launch. A child killed inside the parent's 2 s watch window while
+the parent also died exactly then (kill -9 race) remains unrescuable;
+accepted.
