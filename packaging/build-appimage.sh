@@ -1,22 +1,44 @@
 #!/bin/bash
+# Builds one channel's AppImage (work item #5). Usage:
+#   ./build-appimage.sh stable   -> jipipe-launcher-stable-linux-x64.AppImage
+#   ./build-appimage.sh volvox   -> jipipe-volvox-launcher-linux-x64.AppImage
 set -e
+
+CHANNEL="${1:?usage: build-appimage.sh <stable|volvox>}"
+
+if [ "$CHANNEL" = "stable" ]; then
+    # The stable product: its own binary, desktop file and icon.
+    BINARY="jipipe-launcher-stable-linux-x64"
+    DESKTOP="jipipe-launcher-stable.desktop"
+    ICON="jipipe-launcher-stable.png"
+    OUT="jipipe-launcher-stable-linux-x64.AppImage"
+elif [ "$CHANNEL" = "volvox" ]; then
+    # The volvox (rolling) product.
+    BINARY="jipipe-volvox-launcher-linux-x64"
+    DESKTOP="jipipe-volvox-launcher.desktop"
+    ICON="jipipe-volvox-launcher.png"
+    OUT="jipipe-volvox-launcher-linux-x64.AppImage"
+else
+    echo "Unknown channel: $CHANNEL (expected stable or volvox)" >&2
+    exit 1
+fi
 
 APPDIR="jipipe-launcher.AppDir"
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/bin"
 mkdir -p "$APPDIR/usr/share/applications"
 
-cp jipipe-launcher-linux-x64 "$APPDIR/usr/bin/jipipe-launcher"
-chmod +x "$APPDIR/usr/bin/jipipe-launcher"
+cp "$BINARY" "$APPDIR/usr/bin/${BINARY%-linux-x64}"
+chmod +x "$APPDIR/usr/bin/${BINARY%-linux-x64}"
 
 cp packaging/appimage/AppRun "$APPDIR/AppRun"
 chmod +x "$APPDIR/AppRun"
 
-cp packaging/appimage/jipipe-launcher.desktop "$APPDIR/jipipe-launcher.desktop"
+cp "packaging/appimage/$DESKTOP" "$APPDIR/jipipe-launcher.desktop"
 
 mkdir -p "$APPDIR/usr/share/icons/hicolor/256x256/apps"
-cp packaging/appimage/jipipe-launcher.png "$APPDIR/usr/share/icons/hicolor/256x256/apps/jipipe-launcher.png"
-cp packaging/appimage/jipipe-launcher.png "$APPDIR/jipipe-launcher.png"
+cp "packaging/appimage/$ICON" "$APPDIR/usr/share/icons/hicolor/256x256/apps/$ICON"
+cp "packaging/appimage/$ICON" "$APPDIR/jipipe-launcher.png"
 
 # appimagetool is baked into the CI base image; the download below is the
 # fallback for local runs outside CI.
@@ -36,6 +58,6 @@ fi
 export APPIMAGE_EXTRACT_AND_RUN=1
 export ARCH=x86_64
 
-"$APPIMAGETOOL" "$APPDIR" jipipe-launcher-linux-x64.AppImage
+"$APPIMAGETOOL" "$APPDIR" "$OUT"
 
 rm -rf "$APPDIR"

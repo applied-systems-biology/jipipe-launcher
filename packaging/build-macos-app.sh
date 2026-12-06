@@ -1,30 +1,58 @@
 #!/bin/bash
+# Builds one channel's macOS app bundle (work item #5). Usage:
+#   ./build-macos-app.sh stable   -> jipipe-launcher-stable-macos.zip
+#   ./build-macos-app.sh volvox   -> jipipe-volvox-launcher-macos.zip
+#
+# The volvox bundle keeps the LEGACY name and bundle id ("JIPipe
+# Launcher.app", org.hkijena.jipipe.launcher): it is the product the
+# snapshot launcher's self-update flow installs, and self-update replaces
+# the bundle at its running path.
 set -e
 
-APP_NAME="JIPipe Launcher"
+CHANNEL="${1:?usage: build-macos-app.sh <stable|volvox>}"
+
+if [ "$CHANNEL" = "stable" ]; then
+    APP_NAME="JIPipe Stable Launcher"
+    BUNDLE_ID="org.hkijena.jipipe.launcher.stable"
+    EXE="jipipe-launcher-stable"
+    PRODUCT_LABEL="JIPipe"
+    OUT="jipipe-launcher-stable-macos.zip"
+elif [ "$CHANNEL" = "volvox" ]; then
+    APP_NAME="JIPipe Launcher"
+    BUNDLE_ID="org.hkijena.jipipe.launcher"
+    EXE="jipipe-launcher"
+    PRODUCT_LABEL="JIPipe Volvox"
+    OUT="jipipe-volvox-launcher-macos.zip"
+else
+    echo "Unknown channel: $CHANNEL (expected stable or volvox)" >&2
+    exit 1
+fi
+
+APPVERSION="2.1.3"
+
 BUNDLE_DIR="${APP_NAME}.app"
 
 rm -rf "$BUNDLE_DIR"
 mkdir -p "$BUNDLE_DIR/Contents/MacOS"
 mkdir -p "$BUNDLE_DIR/Contents/Resources"
 
-cp jipipe-launcher-macos "$BUNDLE_DIR/Contents/MacOS/jipipe-launcher"
-chmod +x "$BUNDLE_DIR/Contents/MacOS/jipipe-launcher"
+cp "${EXE}-macos" "$BUNDLE_DIR/Contents/MacOS/${EXE}"
+chmod +x "$BUNDLE_DIR/Contents/MacOS/${EXE}"
 
 # Create mode helper scripts
-cat > "$BUNDLE_DIR/Contents/MacOS/JIPipe Snapshot" << 'EOF'
+cat > "$BUNDLE_DIR/Contents/MacOS/${PRODUCT_LABEL}" << EOF
 #!/bin/bash
-DIR="$(dirname "$0")"
-exec "$DIR/jipipe-launcher" --mode jipipe "$@"
+DIR="\$(dirname "\$0")"
+exec "\$DIR/${EXE}" --mode jipipe "\$@"
 EOF
-chmod +x "$BUNDLE_DIR/Contents/MacOS/JIPipe Snapshot"
+chmod +x "$BUNDLE_DIR/Contents/MacOS/${PRODUCT_LABEL}"
 
-cat > "$BUNDLE_DIR/Contents/MacOS/ImageJ (JIPipe Snapshot)" << 'EOF'
+cat > "$BUNDLE_DIR/Contents/MacOS/ImageJ (${PRODUCT_LABEL})" << EOF
 #!/bin/bash
-DIR="$(dirname "$0")"
-exec "$DIR/jipipe-launcher" --mode imagej "$@"
+DIR="\$(dirname "\$0")"
+exec "\$DIR/${EXE}" --mode imagej "\$@"
 EOF
-chmod +x "$BUNDLE_DIR/Contents/MacOS/ImageJ (JIPipe Snapshot)"
+chmod +x "$BUNDLE_DIR/Contents/MacOS/ImageJ (${PRODUCT_LABEL})"
 
 cat > "$BUNDLE_DIR/Contents/Info.plist" << PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -34,11 +62,11 @@ cat > "$BUNDLE_DIR/Contents/Info.plist" << PLIST
     <key>CFBundleName</key>
     <string>${APP_NAME}</string>
     <key>CFBundleExecutable</key>
-    <string>jipipe-launcher</string>
+    <string>${EXE}</string>
     <key>CFBundleIdentifier</key>
-    <string>org.hkijena.jipipe.launcher</string>
+    <string>${BUNDLE_ID}</string>
     <key>CFBundleVersion</key>
-    <string>2.1.3</string>
+    <string>${APPVERSION}</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>NSHighResolutionCapable</key>
@@ -47,5 +75,5 @@ cat > "$BUNDLE_DIR/Contents/Info.plist" << PLIST
 </plist>
 PLIST
 
-zip -r jipipe-launcher-macos.zip "$BUNDLE_DIR"
+zip -r "$OUT" "$BUNDLE_DIR"
 rm -rf "$BUNDLE_DIR"
