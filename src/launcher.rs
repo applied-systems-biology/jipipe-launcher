@@ -1,7 +1,19 @@
+use crate::channel;
 use crate::instance;
 use crate::platform::{self, LaunchMode};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// The arguments passed to the launched executable: the channel's
+/// display-mode argument for JIPipe (jipipe #1372 - JIPipe ignores it
+/// harmlessly until it exists), nothing for ImageJ (fiji is
+/// channel-agnostic).
+fn launch_args(mode: LaunchMode) -> Vec<String> {
+    match mode {
+        LaunchMode::Jipipe => vec![channel::DISPLAY_MODE_ARG.to_string()],
+        LaunchMode::Imagej => Vec::new(),
+    }
+}
 
 pub fn find_executable(mode: LaunchMode) -> PathBuf {
     let instance_dir = instance::get_instance_dir();
@@ -45,6 +57,7 @@ pub fn launch_in(instance_dir: &Path, mode: LaunchMode) -> Result<(), String> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
+        .args(launch_args(mode))
         .spawn()
         .map_err(|e| format!("Failed to launch {:?}: {}", exe_path, e))?;
 
@@ -70,6 +83,14 @@ mod tests {
         // On Windows "ImageJ-win64.exe"
         // On macOS "ImageJ-macosx"
         assert!(path_str.contains("fiji") || path_str.contains("ImageJ"));
+    }
+
+    #[test]
+    fn launch_args_pass_the_display_mode_only_to_jipipe() {
+        // The JIPipe launch carries the channel's display-mode argument
+        // (jipipe #1372); fiji/ImageJ is channel-agnostic and gets none.
+        assert_eq!(launch_args(LaunchMode::Jipipe), vec![channel::DISPLAY_MODE_ARG.to_string()]);
+        assert!(launch_args(LaunchMode::Imagej).is_empty());
     }
 
     #[test]
