@@ -1212,6 +1212,14 @@ impl eframe::App for LauncherApp {
                 }
             }
             UserIntent::SkipUpdate => {
+                // Remember the skipped version: the prompt never re-appears
+                // for it (work item #5), then launch the installed version.
+                if let Some(snapshot) = self.pending_snapshot.clone() {
+                    if !self.config.skipped_versions.contains(&snapshot.version) {
+                        self.config.skipped_versions.push(snapshot.version);
+                        self.save_config();
+                    }
+                }
                 // Launch the installed version without updating.
                 if self.skip_update_in(&instance::get_instance_dir()) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1446,6 +1454,7 @@ fn spawn_worker(
                     config.installed_version.as_deref(),
                     &snapshot.version,
                     instance_installed,
+                    &config.skipped_versions,
                 ) {
                     // Update available and an instance exists: hand the
                     // decision to the update prompt and stop. The GUI starts
@@ -1499,10 +1508,19 @@ fn version_differs(installed: Option<&str>, latest: &str) -> bool {
 }
 
 /// True when the launcher must ask the user before updating: the fetched
-/// version differs from the installed one **and** an instance is actually
-/// installed (a first run auto-installs without a prompt).
-fn should_prompt_update(installed: Option<&str>, latest: &str, instance_installed: bool) -> bool {
-    version_differs(installed, latest) && instance_installed
+/// version differs from the installed one, an instance is actually
+/// installed (a first run auto-installs without a prompt), and the fetched
+/// version was not skipped by the user earlier (a skipped version never
+/// re-prompts).
+fn should_prompt_update(
+    installed: Option<&str>,
+    latest: &str,
+    instance_installed: bool,
+    skipped: &[String],
+) -> bool {
+    version_differs(installed, latest)
+        && instance_installed
+        && !skipped.iter().any(|v| v == latest)
 }
 
 /// The JIPipe download → extract → install phase, as a worker-thread body.
@@ -1827,24 +1845,48 @@ mod tests {
 
     #[test]
     fn should_prompt_update_truth_table() {
+        let no_skips: Vec<String> = Vec::new();
         assert!(should_prompt_update(
             Some("6.0.0 (snapshot 1)"),
             "6.0.0 (snapshot 2)",
-            true
+            true,
+            &no_skips
         ));
         // Up to date:
         assert!(!should_prompt_update(
             Some("6.0.0 (snapshot 2)"),
             "6.0.0 (snapshot 2)",
-            true
+            true,
+            &no_skips
         ));
         // First run: auto-install, no prompt:
-        assert!(!should_prompt_update(None, "6.0.0 (snapshot 2)", false));
+        assert!(!should_prompt_update(None, "6.0.0 (snapshot 2)", false, &no_skips));
         // Config version set but instance dir gone: no prompt, auto-install path:
         assert!(!should_prompt_update(
             Some("6.0.0 (snapshot 1)"),
             "6.0.0 (snapshot 2)",
-            false
+            false,
+            &no_skips
+        ));
+    }
+
+    #[test]
+    fn should_prompt_update_honors_skipped_versions() {
+        // A skipped version never re-prompts, even when everything else
+        // says prompt (work item #5: the dialog does not reappear).
+        let skipped = vec!["6.1.2402".to_string()];
+        assert!(!should_prompt_update(
+            Some("6.1.2400"),
+            "6.1.2402",
+            true,
+            &skipped
+        ));
+        // A skipped OLD version does not suppress a NEWER one:
+        assert!(should_prompt_update(
+            Some("6.1.2400"),
+            "6.1.2403",
+            true,
+            &skipped
         ));
     }
 
