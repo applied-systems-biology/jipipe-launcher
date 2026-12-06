@@ -1,4 +1,5 @@
 use crate::api;
+use crate::channel;
 use crate::config::{self, Config};
 use crate::download::{self, DownloadProgress};
 use crate::instance;
@@ -155,8 +156,11 @@ impl MockupState {
             Self::Offline => GuiState::OfflineMode(version.to_string()),
             Self::UpToDate => GuiState::UpToDate(version.to_string()),
             Self::Error => GuiState::Error(
-                "Cannot connect to server (connection refused). No JIPipe snapshot is installed.\n\nPlease check your internet connection and try again."
-                    .to_string(),
+                format!(
+                    "Cannot connect to server (connection refused). No {} installation found.\n\nPlease check your internet connection and try again.",
+                    channel::PRODUCT_NAME
+                )
+                .to_string(),
             ),
             Self::UpdatingLauncher => GuiState::UpdatingLauncher {
                 version: version.to_string(),
@@ -404,7 +408,10 @@ impl LauncherApp {
 
         match state {
                 GuiState::Checking => {
-                    ui.heading("Checking for latest snapshot...");
+                    ui.heading(format!(
+                        "Checking for the latest {} build...",
+                        channel::PRODUCT_NAME
+                    ));
                     ui.add_space(10.0);
                     ui.spinner();
                     UserIntent::None
@@ -417,7 +424,7 @@ impl LauncherApp {
                 } => {
                     // Image-3 layout: heading + transfer stats centered, the
                     // progress bar pinned to the bottom next to Cancel.
-                    ui.heading(format!("Downloading JIPipe {}", version));
+                    ui.heading(format!("Downloading {} {}", channel::PRODUCT_NAME, version));
                     ui.add_space(12.0);
                     if *total > 0 {
                         let frac = (*downloaded as f32 / *total as f32).clamp(0.0, 1.0);
@@ -483,14 +490,14 @@ impl LauncherApp {
                     UserIntent::None
                 }
                 GuiState::Extracting(version) => {
-                    ui.heading(format!("Installing JIPipe {}...", version));
+                    ui.heading(format!("Installing {} {}...", channel::PRODUCT_NAME, version));
                     ui.add_space(12.0);
                     // Indeterminate: the extractor reports no progress.
                     self.progress_bar_bottom(ui, brightness, Some(0.5), true);
                     UserIntent::None
                 }
                 GuiState::Launching(version) => {
-                    ui.heading(format!("Launching JIPipe {}...", version));
+                    ui.heading(format!("Launching {} {}...", channel::PRODUCT_NAME, version));
                     UserIntent::None
                 }
                 GuiState::OfflineMode(version) => {
@@ -500,7 +507,7 @@ impl LauncherApp {
                     UserIntent::None
                 }
                 GuiState::UpToDate(version) => {
-                    ui.heading(format!("JIPipe {} is up to date.", version));
+                    ui.heading(format!("{} {} is up to date.", channel::PRODUCT_NAME, version));
                     ui.add_space(10.0);
                     ui.label("Launching...");
                     UserIntent::None
@@ -691,7 +698,7 @@ impl LauncherApp {
             Self::prompt_info_row(
                 ui,
                 widgets::Icon::Info,
-                &format!("The current version is {} {}", theme::PRODUCT_NAME, current),
+                &format!("The current version is {} {}", channel::PRODUCT_NAME, current),
                 row_icons,
             );
             ui.add_space(6.0);
@@ -700,7 +707,7 @@ impl LauncherApp {
                 widgets::Icon::DownloadCircle,
                 &format!(
                     "You can update to {} {}",
-                    theme::PRODUCT_NAME, snapshot.version
+                    channel::PRODUCT_NAME, snapshot.version
                 ),
                 row_icons,
             );
@@ -730,7 +737,7 @@ impl LauncherApp {
             ui.add_space(10.0);
 
             let mut checked = self.config.auto_update;
-            let checkbox_label = format!("Automatically update {}", theme::PRODUCT_NAME);
+            let checkbox_label = format!("Automatically update {}", channel::PRODUCT_NAME);
             let response = widgets::checkbox(ui, &mut checked, &checkbox_label);
             if response.changed() {
                 self.config.auto_update = checked;
@@ -1473,8 +1480,9 @@ fn spawn_worker(
                         &tx,
                         &ctx,
                         ProgressMessage::Error(format!(
-                            "Cannot connect to server ({}). No JIPipe snapshot is installed.\n\nPlease check your internet connection and try again.",
-                            api_err
+                            "Cannot connect to server ({}). No {} installation found.\n\nPlease check your internet connection and try again.",
+                            api_err,
+                            channel::PRODUCT_NAME
                         )),
                     );
                 }
@@ -1694,17 +1702,18 @@ mod tests {
             MockupState::UpdateAvailable.to_state("6.0.0 (snapshot 42)"),
             egui::Theme::Light,
         );
-        for needle in [
-            "A new update is available",
-            "The current version is JIPipe",
-            "You can update to JIPipe",
-            "Automatically update JIPipe",
-            "Update (5s)",
-            "Skip",
-            "Cancel",
-        ] {
+        let needles: Vec<String> = vec![
+            "A new update is available".to_string(),
+            format!("The current version is {}", channel::PRODUCT_NAME),
+            format!("You can update to {}", channel::PRODUCT_NAME),
+            format!("Automatically update {}", channel::PRODUCT_NAME),
+            "Update (5s)".to_string(),
+            "Skip".to_string(),
+            "Cancel".to_string(),
+        ];
+        for needle in &needles {
             assert!(
-                all_text(&shapes).iter().any(|t| t.contains(needle)),
+                all_text(&shapes).iter().any(|t| t.contains(needle.as_str())),
                 "missing: {needle} in {:?}",
                 all_text(&shapes)
             );
@@ -2030,7 +2039,12 @@ mod tests {
         assert!(
             all_text(&shapes)
                 .iter()
-                .any(|t| t.contains("The current version is JIPipe unknown")),
+                .any(|t| {
+                    t.contains(&format!(
+                        "The current version is {} unknown",
+                        channel::PRODUCT_NAME
+                    ))
+                }),
             "texts: {:?}",
             all_text(&shapes)
         );
@@ -2858,8 +2872,12 @@ mod tests {
     #[test]
     fn render_chrome_uses_heading_sizes() {
         let shapes = render_shapes(GuiState::Checking, egui::Theme::Light);
+        let checking = format!(
+            "Checking for the latest {} build...",
+            channel::PRODUCT_NAME
+        );
         assert_eq!(
-            text_section_font_size(&shapes, "Checking for latest snapshot..."),
+            text_section_font_size(&shapes, &checking),
             Some(theme::FONT_HUGE),
             "state headings must use JIPipe's huge (16pt) font size"
         );

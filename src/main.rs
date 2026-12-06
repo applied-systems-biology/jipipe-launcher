@@ -61,7 +61,7 @@ fn main() {
         .with_min_inner_size(size)
         .with_max_inner_size(size)
         .with_resizable(false)
-        .with_title("JIPipe Launcher");
+        .with_title(channel::WINDOW_TITLE);
     if let Some(icon) = theme::window_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -72,7 +72,7 @@ fn main() {
     };
 
     let _ = eframe::run_native(
-        "JIPipe Launcher",
+        channel::WINDOW_TITLE,
         options,
         Box::new(move |cc| {
             // Apply the JIPipe theme for the OS brightness detected so far.
