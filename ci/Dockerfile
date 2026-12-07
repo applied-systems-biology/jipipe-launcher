@@ -15,6 +15,8 @@ FROM rust:1.93-slim
 
 # Union of the package lists of the former job-specific before_scripts
 # (build:linux: the GTK/WebKit dev stack; package:linux: curl/fuse/file).
+# git: the sync_github_repo job pushes branches and tags from inside the
+# container (the runner's own git only does the checkout).
 # rust:1.93-slim is Debian 13 (trixie); libfuse2 still exists there.
 # deb.debian.org is CDN-backed, so no apt mirror rewrite is needed (unlike
 # jipipe's Ubuntu-based image - see the archive.ubuntu.com outage notes
@@ -23,6 +25,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
         librsvg2-dev ca-certificates curl fuse libfuse2 file \
+        git \
     && rm -rf /var/lib/apt/lists/*
 
 # appimagetool for the AppImage packaging (packaging/build-appimage.sh).
