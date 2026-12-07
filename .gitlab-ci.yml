@@ -54,6 +54,7 @@ launcher_ci_base_image:
 build:linux:
   stage: build
   script:
+    - export LAUNCHER_PUBLISH_VERSION="$(bash ci/publish_version.sh)"
     - cargo build --release --features stable
     - cp target/release/jipipe-launcher jipipe-launcher-stable-linux-x64
     - cargo build --release --features volvox
@@ -73,6 +74,10 @@ build:windows:
   tags:
     - windows
   script:
+    - |
+      # PowerShell mirror of ci/publish_version.sh (no bash on the runner).
+      $cargoVersion = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"$').Matches[0].Groups[1].Value
+      $env:LAUNCHER_PUBLISH_VERSION = $cargoVersion.Substring(0, $cargoVersion.LastIndexOf('.')) + ".$env:CI_PIPELINE_IID"
     - cargo build --release --features stable
     - copy target\release\jipipe-launcher.exe jipipe-launcher-stable-win64.exe
     - cargo build --release --features volvox
@@ -92,6 +97,7 @@ build:macos:
   tags:
     - macos
   script:
+    - export LAUNCHER_PUBLISH_VERSION="$(bash ci/publish_version.sh)"
     - cargo build --release --features stable
     - cp target/release/jipipe-launcher jipipe-launcher-stable-macos
     - cargo build --release --features volvox
@@ -111,6 +117,7 @@ package:linux:
   needs:
     - build:linux
   script:
+    - export LAUNCHER_PUBLISH_VERSION="$(bash ci/publish_version.sh)"
     - chmod +x jipipe-launcher-stable-linux-x64 jipipe-volvox-launcher-linux-x64
     - tar -czf jipipe-launcher-stable-linux-x64.tar.gz jipipe-launcher-stable-linux-x64
     - tar -czf jipipe-volvox-launcher-linux-x64.tar.gz jipipe-volvox-launcher-linux-x64
@@ -123,9 +130,7 @@ package:linux:
       - jipipe-volvox-launcher-linux-x64.tar.gz
       - jipipe-volvox-launcher-linux-x64.AppImage
     expire_in: 1 week
-  only:
-    - tags
-    - master
+  only: [tags, master, stable]
 
 package:windows:
   stage: package
@@ -134,6 +139,11 @@ package:windows:
   needs:
     - build:windows
   script:
+    - |
+      # PowerShell mirror of ci/publish_version.sh (no bash on the runner).
+      $cargoVersion = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"$').Matches[0].Groups[1].Value
+      $publishVersion = $cargoVersion.Substring(0, $cargoVersion.LastIndexOf('.')) + ".$env:CI_PIPELINE_IID"
+      $env:LAUNCHER_PUBLISH_VERSION = $publishVersion
     # The volvox installer/portable keep the LEGACY installed exe name
     # (JIPipeLauncher install dir, jipipe-launcher-win64.exe): the volvox
     # product is the successor of the snapshot launcher and upgrades such
@@ -142,8 +152,8 @@ package:windows:
     - copy jipipe-volvox-launcher-win64.exe packaging\nsis\jipipe-launcher-win64.exe
     - powershell Compress-Archive -Path jipipe-launcher-stable-win64.exe -DestinationPath jipipe-launcher-stable-win64.zip
     - powershell Compress-Archive -Path jipipe-volvox-launcher-win64.exe -DestinationPath jipipe-volvox-launcher-win64.zip
-    - makensis -V2 "-DAPPNAME=JIPipe Stable Launcher" "-DEXENAME=jipipe-launcher-stable-win64.exe" "-DINSTALLDIRNAME=JIPipeLauncherStable" "-DREGROOTNAME=JIPipeLauncherStable" "-DUNINSTALLID=JIPipeLauncherStable" "-DPRODUCTSHORTCUT=JIPipe" "-DIMAGEJSHORTCUT=ImageJ (JIPipe)" "-DOUTFILEBASE=jipipe-launcher-stable-win64-installer" "-DAPPDESCRIPTION=Launcher for stable JIPipe releases" packaging\nsis\jipipe-launcher.nsi
-    - makensis -V2 "-DAPPNAME=JIPipe Volvox Launcher" "-DEXENAME=jipipe-launcher-win64.exe" "-DPRODUCTSHORTCUT=JIPipe Volvox" "-DIMAGEJSHORTCUT=ImageJ (JIPipe Volvox)" "-DICONFILE=jipipe-volvox.ico" "-DOUTFILEBASE=jipipe-volvox-launcher-win64-installer" -DREMOVELEGACYSNAPSHOTSHORTCUTS packaging\nsis\jipipe-launcher.nsi
+    - makensis -V2 "-DAPPVERSION=$publishVersion" "-DAPPNAME=JIPipe Stable Launcher" "-DEXENAME=jipipe-launcher-stable-win64.exe" "-DINSTALLDIRNAME=JIPipeLauncherStable" "-DREGROOTNAME=JIPipeLauncherStable" "-DUNINSTALLID=JIPipeLauncherStable" "-DPRODUCTSHORTCUT=JIPipe" "-DIMAGEJSHORTCUT=ImageJ (JIPipe)" "-DOUTFILEBASE=jipipe-launcher-stable-win64-installer" "-DAPPDESCRIPTION=Launcher for stable JIPipe releases" packaging\nsis\jipipe-launcher.nsi
+    - makensis -V2 "-DAPPVERSION=$publishVersion" "-DAPPNAME=JIPipe Volvox Launcher" "-DEXENAME=jipipe-launcher-win64.exe" "-DPRODUCTSHORTCUT=JIPipe Volvox" "-DIMAGEJSHORTCUT=ImageJ (JIPipe Volvox)" "-DICONFILE=jipipe-volvox.ico" "-DOUTFILEBASE=jipipe-volvox-launcher-win64-installer" -DREMOVELEGACYSNAPSHOTSHORTCUTS packaging\nsis\jipipe-launcher.nsi
     - move packaging\nsis\jipipe-launcher-stable-win64-installer.exe jipipe-launcher-stable-win64-installer.exe
     - move packaging\nsis\jipipe-volvox-launcher-win64-installer.exe jipipe-volvox-launcher-win64-installer.exe
   artifacts:
@@ -153,9 +163,7 @@ package:windows:
       - jipipe-volvox-launcher-win64.zip
       - jipipe-volvox-launcher-win64-installer.exe
     expire_in: 1 week
-  only:
-    - tags
-    - master
+  only: [tags, master, stable]
 
 package:macos:
   stage: package
@@ -164,6 +172,7 @@ package:macos:
   needs:
     - build:macos
   script:
+    - export LAUNCHER_PUBLISH_VERSION="$(bash ci/publish_version.sh)"
     - chmod +x jipipe-launcher-stable-macos jipipe-volvox-launcher-macos
     - bash packaging/build-macos-app.sh stable
     - bash packaging/build-macos-app.sh volvox
@@ -172,9 +181,7 @@ package:macos:
       - jipipe-launcher-stable-macos.zip
       - jipipe-volvox-launcher-macos.zip
     expire_in: 1 week
-  only:
-    - tags
-    - master
+  only: [tags, master, stable]
 
 publish:linux:
   stage: publish
@@ -187,7 +194,17 @@ publish:linux:
         echo "Create a masked CI/CD variable containing a GitLab project access token with api scope."
         exit 1
       fi
-    - VERSION="${CI_COMMIT_TAG:-snapshot${CI_PIPELINE_IID}}"
+    - |
+      # tag → the tag itself (legacy manual flow); stable → the publish
+      # version X.Y.IID; otherwise the snapshot mirror naming (never
+      # advertised for self-update).
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        VERSION="$CI_COMMIT_TAG"
+      elif [ "$CI_COMMIT_BRANCH" = "stable" ]; then
+        VERSION="$(bash ci/publish_version.sh)"
+      else
+        VERSION="snapshot${CI_PIPELINE_IID}"
+      fi
     - |
       # Uploads must fail the job loudly: curl exits 0 on a 3xx redirect
       # even with --fail-with-body (work item #10), so the HTTP status is
@@ -280,9 +297,7 @@ publish:linux:
       - jipipe-volvox-launcher-linux-x64.AppImage
       - jipipe-volvox-launcher-linux-x64.AppImage.sha256
     expire_in: 1 month
-  only:
-    - tags
-    - master
+  only: [tags, master, stable]
 
 publish:windows:
   stage: publish
@@ -315,7 +330,9 @@ publish:windows:
       # resolved HERE as a PowerShell variable: $env:VERSION does not
       # exist (the runner exports CI_* variables, not VERSION), and an
       # empty version segment produced a 400 (work item #11).
-      $version = if ($env:CI_COMMIT_TAG) { $env:CI_COMMIT_TAG } else { "snapshot$env:CI_PIPELINE_IID" }
+      $cargoVersion = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"$').Matches[0].Groups[1].Value
+      $publishVersion = $cargoVersion.Substring(0, $cargoVersion.LastIndexOf('.')) + ".$env:CI_PIPELINE_IID"
+      $version = if ($env:CI_COMMIT_TAG) { $env:CI_COMMIT_TAG } elseif ($env:CI_COMMIT_BRANCH -eq "stable") { $publishVersion } else { "snapshot$env:CI_PIPELINE_IID" }
       $base = "$env:CI_API_V4_URL/projects/$env:CI_PROJECT_ID/packages/generic/$env:PACKAGE_NAME/$version"
       function Show-Body($file) { if (Test-Path "$file") { Get-Content "$file" }; Remove-Item "$file" -ErrorAction SilentlyContinue }
       function Upload-Checked($src, $dest) {
@@ -354,9 +371,7 @@ publish:windows:
       - jipipe-volvox-launcher-win64.zip.sha256
       - jipipe-volvox-launcher-win64-installer.exe.sha256
     expire_in: 1 month
-  only:
-    - tags
-    - master
+  only: [tags, master, stable]
 
 publish:macos:
   stage: publish
@@ -371,7 +386,17 @@ publish:macos:
         echo "Create a masked CI/CD variable containing a GitLab project access token with api scope."
         exit 1
       fi
-    - VERSION="${CI_COMMIT_TAG:-snapshot${CI_PIPELINE_IID}}"
+    - |
+      # tag → the tag itself (legacy manual flow); stable → the publish
+      # version X.Y.IID; otherwise the snapshot mirror naming (never
+      # advertised for self-update).
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        VERSION="$CI_COMMIT_TAG"
+      elif [ "$CI_COMMIT_BRANCH" = "stable" ]; then
+        VERSION="$(bash ci/publish_version.sh)"
+      else
+        VERSION="snapshot${CI_PIPELINE_IID}"
+      fi
     - |
       # Uploads must fail the job loudly: curl exits 0 on a 3xx redirect
       # even with --fail-with-body (work item #10), so the HTTP status is
@@ -454,6 +479,4 @@ publish:macos:
       - jipipe-volvox-launcher-macos.zip
       - jipipe-volvox-launcher-macos.zip.sha256
     expire_in: 1 month
-  only:
-    - tags
-    - master
+  only: [tags, master, stable]
