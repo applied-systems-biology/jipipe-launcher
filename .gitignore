@@ -1,5 +1,6 @@
 /target
 *.swp
+__pycache__/
 *.swo
 .idea/
 .vscode/

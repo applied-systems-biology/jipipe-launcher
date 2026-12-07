@@ -104,7 +104,9 @@ the GitLab generic package registry and GitHub Releases.
 
 Build jobs run on every push. Package and publish jobs run only on `master`,
 `stable`, and tags. The `version_reconcile` job runs on MR pipelines
-targeting `master`.
+targeting `master`. The GitLab tag that `publish_github_stable` creates via
+the API spawns its own tag pipeline, which the `workflow:` rules skip so the
+identical build is never duplicated.
 
 ### Release flow
 

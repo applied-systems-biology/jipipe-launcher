@@ -283,6 +283,27 @@ def push(repo, source_branch, push_url):
     _git(repo, "push", "-q", push_url, f"HEAD:refs/heads/{source_branch}")
 
 
+def build_push_url(repository, token):
+    """The push URL authenticated as the reconciler, or None when the
+    repository URL is not HTTP(S).
+
+    GitLab's CI_REPOSITORY_URL embeds the job token as userinfo
+    (https://gitlab-ci-token:<job-token>@host/path); that userinfo is
+    stripped BEFORE ours is substituted, otherwise the URL carries a
+    double userinfo, which libcurl rejects ("URL rejected: Port number
+    was not a decimal number").
+    """
+    repository = re.sub(r"(https?://)[^/@]+@", r"\1", repository or "")
+    if not (repository.startswith("http://") or repository.startswith("https://")):
+        return None
+    # the same host/path, authenticated as the reconciler token
+    return re.sub(
+        r"(https?://)",
+        lambda match: match.group(1) + "reconciler:" + token + "@",
+        repository,
+    )
+
+
 def reconcile(repo, source_branch, target_branch, labels, master_ref="origin/master",
               push_url=None):
     """One reconciler run. Returns ("skipped"|"pass"|"reconciled", message).
@@ -328,7 +349,8 @@ def fetch_mr_labels(gitlab_url, project_id, mr_iid, token):
     )
     request = urllib.request.Request(url, headers={"PRIVATE-TOKEN": token})
     try:
-        with urllib.request.urlopen(request) as response:
+        # the timeout keeps a hung GitLab API from burning runner minutes
+        with urllib.request.urlopen(request, timeout=30) as response:
             merge_request = json.load(response)
     except (OSError, ValueError) as error:
         raise ReconcileError(
@@ -384,14 +406,9 @@ def main(argv=None):
     push_token = os.environ.get("VERSION_RECONCILE_TOKEN", "")
     push_url = None
     if push_token:
-        repository = os.environ.get("CI_REPOSITORY_URL", "")
-        if repository.startswith("http://") or repository.startswith("https://"):
-            # the same host/path, authenticated as the reconciler token
-            push_url = re.sub(
-                r"(https?://)",
-                lambda match: match.group(1) + "reconciler:" + push_token + "@",
-                repository,
-            )
+        push_url = build_push_url(
+            os.environ.get("CI_REPOSITORY_URL", ""), push_token
+        )
     try:
         outcome, message = reconcile(
             args.repo,
@@ -405,13 +422,20 @@ def main(argv=None):
         return 1
     if outcome == "reconciled":
         if not push_url:
-            print(
-                "version_reconcile: FAIL: " + message + " - but "
-                "VERSION_RECONCILE_TOKEN is not set, so the correction "
-                "cannot be pushed. Create a masked, NON-protected project "
-                "access token (Developer role, write_repository scope) in "
-                "the CI/CD variable VERSION_RECONCILE_TOKEN."
-            )
+            if not push_token:
+                print(
+                    "version_reconcile: FAIL: " + message + " - but "
+                    "VERSION_RECONCILE_TOKEN is not set, so the correction "
+                    "cannot be pushed. Create a masked, NON-protected project "
+                    "access token (Developer role, write_repository scope) in "
+                    "the CI/CD variable VERSION_RECONCILE_TOKEN."
+                )
+            else:
+                print(
+                    "version_reconcile: FAIL: " + message + " - but "
+                    "CI_REPOSITORY_URL is not set or not HTTP(S); cannot "
+                    "build the push URL."
+                )
             return 1
         print("version_reconcile: " + message)
         return 1

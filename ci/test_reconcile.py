@@ -183,5 +183,32 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(reconcile.advance_xy("2.2", "none"), "2.2")
 
 
+class BuildPushUrlTests(unittest.TestCase):
+    def test_strips_embedded_job_token_userinfo(self):
+        # CI_REPOSITORY_URL embeds the job token as userinfo (GitLab
+        # format); a blind substitution would produce a double userinfo,
+        # which libcurl rejects.
+        self.assertEqual(
+            reconcile.build_push_url(
+                "https://gitlab-ci-token:JOB@gitlab.example.com/g/p.git",
+                "TOK",
+            ),
+            "https://reconciler:TOK@gitlab.example.com/g/p.git",
+        )
+
+    def test_plain_https_repository_url(self):
+        self.assertEqual(
+            reconcile.build_push_url(
+                "https://gitlab.example.com/g/p.git", "TOK"
+            ),
+            "https://reconciler:TOK@gitlab.example.com/g/p.git",
+        )
+
+    def test_ssh_repository_url_returns_none(self):
+        self.assertIsNone(
+            reconcile.build_push_url("git@gitlab.example.com:g/p.git", "TOK")
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
