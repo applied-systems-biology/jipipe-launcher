@@ -18,8 +18,23 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// Version of the running launcher, from the crate manifest.
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Version of the running launcher. CI release builds set
+/// `LAUNCHER_PUBLISH_VERSION` (via build.rs) to the exact published
+/// version `X.Y.IID`; without it (local dev), the crate manifest version
+/// is used.
+pub const CURRENT_VERSION: &str =
+    publish_version_override(option_env!("LAUNCHER_PUBLISH_VERSION"), env!("CARGO_PKG_VERSION"));
+
+/// The publish-time override wins; the manifest version is the fallback.
+pub const fn publish_version_override(
+    publish: Option<&'static str>,
+    manifest: &'static str,
+) -> &'static str {
+    match publish {
+        Some(v) => v,
+        None => manifest,
+    }
+}
 
 /// How the running launcher is installed, which selects the artifact and the
 /// replace target.
@@ -1476,6 +1491,16 @@ mod tests {
         assert!(!version_is_newer("2.2.0", "2.1.0"));
         assert!(!version_is_newer("garbage", "2.1.0"));
         assert!(!version_is_newer("2.1.0", "snapshot5"));
+    }
+
+    #[test]
+    fn current_version_override_wins_when_set() {
+        assert_eq!(publish_version_override(Some("2.3.41"), "2.2.0"), "2.3.41");
+    }
+
+    #[test]
+    fn current_version_none_uses_manifest_version() {
+        assert_eq!(publish_version_override(None, "2.2.0"), "2.2.0");
     }
 
     #[test]

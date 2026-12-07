@@ -92,21 +92,51 @@ The launcher stores its configuration at (channel-scoped, work item #5):
 ## CI/CD
 
 GitLab CI builds both channel products (work item #5) and publishes them to
-the GitLab generic package registry.
+the GitLab generic package registry and GitHub Releases.
 
 ### Pipeline stages
 
 1. **build**: `cargo build --release --features stable` and `cargo build --release --features volvox` on Linux (Docker), Windows, and macOS runners
 2. **package**: create platform archives per channel (tar.gz, zip, AppImage, NSIS installer, macOS app bundle)
 3. **publish**: upload all packages to the GitLab generic package registry
+   and create the GitHub Releases (the `sync_github_repo`,
+   `publish_github_rolling`, and `publish_github_stable` jobs)
 
-Build jobs run on every push. Package and publish jobs run only on `master` and tags.
+Build jobs run on every push. Package and publish jobs run only on `master`,
+`stable`, and tags. The `version_reconcile` job runs on MR pipelines
+targeting `master`. The GitLab tag that `publish_github_stable` creates via
+the API spawns its own tag pipeline, which the `workflow:` rules skip so the
+identical build is never duplicated.
+
+### Release flow
+
+Releases are produced by merging `master` into `stable` (a maintainer MR;
+the reconciler carries the version). There are no manual version edits and
+no manual tags:
+
+- The publish version is `X.Y.IID`: `X.Y` is the base version from
+  `Cargo.toml` (its patch digit is a placeholder CI never publishes) and
+  `IID` is the pipeline's `CI_PIPELINE_IID`.
+- Every MR targeting `master` carries exactly one `semver::major` /
+  `semver::minor` / `semver::nobump` label; the `version_reconcile` job
+  advances `Cargo.toml`'s base version accordingly, so `master` always
+  reflects its content.
+- Pushes to `master` publish a rolling prerelease `X.Y.IID` on GitHub
+  (`publish_github_rolling`).
+- Pushes to `stable` publish the full GitHub release plus the GitLab
+  package mirror and the matching tag (`publish_github_stable`).
+- GitHub Releases
+  (https://github.com/applied-systems-biology/jipipe-launcher/releases)
+  are the primary download source (the CMS advertises it); GitLab packages
+  remain the stable-channel mirror.
 
 ### Published packages
 
 Packages are published under the package name `jipipe-launcher` in the GitLab
-generic package registry. The version is `snapshot{IID}` for master pushes, or
-the tag name for tag pushes. One release carries BOTH channels' flavors:
+generic package registry. The version is `snapshot{IID}` for master pushes,
+`X.Y.IID` for stable pushes, or the tag name for legacy tag pushes. GitHub
+Releases (https://github.com/applied-systems-biology/jipipe-launcher/releases)
+are the primary download platform. One release carries BOTH channels' flavors:
 
 | Channel | Platform | Files |
 |---------|----------|-------|
@@ -127,6 +157,8 @@ under `JIPipeLauncherStable`. Both can coexist on one machine.
 | Variable | Scope | Description |
 |----------|-------|-------------|
 | `PACKAGE_UPLOAD_TOKEN` | Masked CI/CD variable | GitLab project access token with `api` scope. Used to authenticate package registry uploads via the `PRIVATE-TOKEN` header. Create one under **Settings > Access Tokens** in the GitLab project, then add it under **Settings > CI/CD > Variables** as a masked variable. |
+| `GH_TOKEN` | Masked CI/CD variable | GitHub fine-grained PAT with **Contents** read/write on `applied-systems-biology/jipipe-launcher`. Used by `sync_github_repo` (branch/tag mirror push) and the `publish_github_*` jobs (`gh release create`/`upload`). Create one under **Settings > Developer settings > Fine-grained personal access tokens** on GitHub, then add it under **Settings > CI/CD > Variables** as a masked variable. |
+| `VERSION_RECONCILE_TOKEN` | Masked, **non-protected** CI/CD variable | GitLab project access token with Developer role and `api` + `write_repository` scopes. Used by `version_reconcile` to push the reconciled version commits (a job-token push would not retrigger the pipeline). Non-protected because protected variables do not reach MR pipelines. |
 
 ### Runner prerequisites
 
@@ -135,6 +167,7 @@ All tools must be pre-installed on the runners (no `before_script` installation)
 **Linux (Docker):**
 - Rust 1.93+ (`rust:1.93-slim` image)
 - `libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev` (GUI deps)
+- GitHub CLI (`gh`) (GitHub Releases publishing)
 
 **Windows:**
 - Rust toolchain (`cargo` on PATH)
