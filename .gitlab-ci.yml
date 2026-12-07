@@ -510,3 +510,172 @@ publish:macos:
       - jipipe-volvox-launcher-macos.zip.sha256
     expire_in: 1 month
   only: [tags, master, stable]
+
+# GitHub mirror + release publishing (design: GitHub-first release
+# platform). Both publish_github_* jobs need sync_github_repo because
+# `gh release create --target "$CI_COMMIT_SHA"` requires the commit to
+# exist on GitHub before it can succeed.
+
+sync_github_repo:
+  stage: publish
+  # One-way mirror: GitLab master is the single source of truth; nothing
+  # ever writes to GitHub except this push.
+  variables:
+    # Full clone: a shallow client cannot push master to a remote that
+    # does not share its ancestry (jipipe-3 lesson).
+    GIT_DEPTH: "0"
+  script:
+    - |
+      if [ -z "$GH_TOKEN" ]; then
+        echo "GH_TOKEN is not set."
+        echo "Create a masked CI/CD variable containing a GitHub fine-grained PAT with 'Contents: Read and write' on applied-systems-biology/jipipe-launcher."
+        exit 1
+      fi
+    - git config user.name "JIPipe Launcher CI"
+    - git config user.email "ci@jipipe.hki-jena.de"
+    - git remote add github "https://x-access-token:${GH_TOKEN}@github.com/applied-systems-biology/jipipe-launcher.git"
+    - |
+      # GitLab CI checks out a detached HEAD; push the checked-out commit
+      # to the branch the pipeline ran on. --force is defense in depth
+      # (jipipe-3 pattern); normally these are fast-forwards.
+      if [ "$CI_COMMIT_BRANCH" = "stable" ]; then
+        git push --force github HEAD:stable
+      else
+        git push --force github HEAD:master
+      fi
+    - git push --force --tags github
+    - echo "Synced $CI_COMMIT_BRANCH and tags to GitHub"
+  rules:
+    - if: $CI_COMMIT_BRANCH == "master"
+    - if: $CI_COMMIT_BRANCH == "stable"
+
+publish_github_rolling:
+  stage: publish
+  needs:
+    - job: sync_github_repo
+    - job: "package:linux"
+      artifacts: true
+    - job: "package:windows"
+      artifacts: true
+    - job: "package:macos"
+      artifacts: true
+  script:
+    - VERSION="$(bash ci/publish_version.sh)"
+    - |
+      # Ordering guard: an older master pipeline must never overwrite a
+      # newer rolling prerelease of the same X.Y line (jipipe-3 pattern).
+      XY="${VERSION%.*}"
+      MY_IID="${VERSION##*.}"
+      NEWEST_PUBLISHED_IID="$(
+        gh release list --repo applied-systems-biology/jipipe-launcher --limit 100 \
+          --json tagName --jq '.[].tagName' 2>/dev/null \
+          | grep "^${XY}\.[0-9]*$" | grep -o "[0-9]*$" | sort -n | tail -n 1 || true
+      )"
+      if [ -n "$NEWEST_PUBLISHED_IID" ] && [ "$NEWEST_PUBLISHED_IID" -gt "$MY_IID" ]; then
+        echo "A newer rolling prerelease ($XY.$NEWEST_PUBLISHED_IID) already exists; skipping."
+        exit 0
+      fi
+    - |
+      # Idempotent re-runs: delete-and-recreate the same version.
+      if gh release view "$VERSION" --repo applied-systems-biology/jipipe-launcher >/dev/null 2>&1; then
+        echo "Existing release $VERSION found; deleting before recreate"
+        gh release delete "$VERSION" --repo applied-systems-biology/jipipe-launcher --yes
+      fi
+    - |
+      # The frozen asset contract (design Global Constraints); every asset
+      # gets a <name>.sha256 sidecar with exactly this name - the CMS
+      # sha256-sibling matcher depends on it.
+      FILES="jipipe-launcher-stable-linux-x64.tar.gz jipipe-launcher-stable-linux-x64.AppImage jipipe-volvox-launcher-linux-x64.tar.gz jipipe-volvox-launcher-linux-x64.AppImage jipipe-launcher-stable-win64.zip jipipe-launcher-stable-win64-installer.exe jipipe-volvox-launcher-win64.zip jipipe-volvox-launcher-win64-installer.exe jipipe-launcher-stable-macos.zip jipipe-volvox-launcher-macos.zip"
+      for f in $FILES; do
+        test -f "$f" || { echo "Missing packaged artifact: $f"; exit 1; }
+        sha256_of() {
+          if command -v sha256sum > /dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+          else shasum -a 256 "$1" | cut -d' ' -f1; fi
+        }
+        sha256_of "$f" > "$f.sha256"
+      done
+    - |
+      test -n "${GH_TOKEN:-}" || { echo "GH_TOKEN is not set."; exit 1; }
+      gh release create "$VERSION" \
+        --repo applied-systems-biology/jipipe-launcher \
+        --prerelease \
+        --target "$CI_COMMIT_SHA" \
+        --title "JIPipe Launcher $VERSION (rolling)" \
+        --notes "Rolling build $VERSION of the JIPipe launchers (both channels' flavors). Stable releases are published from the stable branch."
+      for f in $FILES; do
+        gh release upload "$VERSION" "$f" "$f.sha256" --repo applied-systems-biology/jipipe-launcher
+      done
+    - |
+      # Verify every expected asset is present.
+      FOUND="$(gh release view "$VERSION" --repo applied-systems-biology/jipipe-launcher --json assets --jq '.assets[].name' | sort)"
+      for f in $FILES; do
+        echo "$FOUND" | grep -qx "$f" || { echo "Missing GitHub asset: $f"; exit 1; }
+        echo "$FOUND" | grep -qx "$f.sha256" || { echo "Missing GitHub asset: $f.sha256"; exit 1; }
+      done
+      echo "Done. Rolling prerelease: https://github.com/applied-systems-biology/jipipe-launcher/releases/tag/$VERSION"
+  rules:
+    - if: $CI_COMMIT_BRANCH == "master"
+
+publish_github_stable:
+  stage: publish
+  needs:
+    - job: sync_github_repo
+    - job: "package:linux"
+      artifacts: true
+    - job: "package:windows"
+      artifacts: true
+    - job: "package:macos"
+      artifacts: true
+  script:
+    - VERSION="$(bash ci/publish_version.sh)"
+    - |
+      # Idempotent re-runs: delete-and-recreate the same version.
+      if gh release view "$VERSION" --repo applied-systems-biology/jipipe-launcher >/dev/null 2>&1; then
+        echo "Existing release $VERSION found; deleting before recreate"
+        gh release delete "$VERSION" --repo applied-systems-biology/jipipe-launcher --yes
+      fi
+    - |
+      # The frozen asset contract (design Global Constraints); every asset
+      # gets a <name>.sha256 sidecar with exactly this name - the CMS
+      # sha256-sibling matcher depends on it.
+      FILES="jipipe-launcher-stable-linux-x64.tar.gz jipipe-launcher-stable-linux-x64.AppImage jipipe-volvox-launcher-linux-x64.tar.gz jipipe-volvox-launcher-linux-x64.AppImage jipipe-launcher-stable-win64.zip jipipe-launcher-stable-win64-installer.exe jipipe-volvox-launcher-win64.zip jipipe-volvox-launcher-win64-installer.exe jipipe-launcher-stable-macos.zip jipipe-volvox-launcher-macos.zip"
+      for f in $FILES; do
+        test -f "$f" || { echo "Missing packaged artifact: $f"; exit 1; }
+        sha256_of() {
+          if command -v sha256sum > /dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+          else shasum -a 256 "$1" | cut -d' ' -f1; fi
+        }
+        sha256_of "$f" > "$f.sha256"
+      done
+    - |
+      test -n "${GH_TOKEN:-}" || { echo "GH_TOKEN is not set."; exit 1; }
+      gh release create "$VERSION" \
+        --repo applied-systems-biology/jipipe-launcher \
+        --target "$CI_COMMIT_SHA" \
+        --title "JIPipe Launcher $VERSION (stable)" \
+        --notes "JIPipe Launcher $VERSION stable release."
+      for f in $FILES; do
+        gh release upload "$VERSION" "$f" "$f.sha256" --repo applied-systems-biology/jipipe-launcher
+      done
+    - |
+      # Verify every expected asset is present.
+      FOUND="$(gh release view "$VERSION" --repo applied-systems-biology/jipipe-launcher --json assets --jq '.assets[].name' | sort)"
+      for f in $FILES; do
+        echo "$FOUND" | grep -qx "$f" || { echo "Missing GitHub asset: $f"; exit 1; }
+        echo "$FOUND" | grep -qx "$f.sha256" || { echo "Missing GitHub asset: $f.sha256"; exit 1; }
+      done
+      echo "Done. Stable release: https://github.com/applied-systems-biology/jipipe-launcher/releases/tag/$VERSION"
+    - |
+      # Tag the release on GitLab too (PACKAGE_UPLOAD_TOKEN has api scope).
+      code=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+        --header "PRIVATE-TOKEN: $PACKAGE_UPLOAD_TOKEN" \
+        --request POST \
+        --data "tag_name=$VERSION&ref=$CI_COMMIT_SHA" \
+        "$CI_API_V4_URL/projects/$CI_PROJECT_ID/repository/tags")
+      case "$code" in
+        201) echo "GitLab tag $VERSION created" ;;
+        409|400) echo "GitLab tag $VERSION already exists; leaving it untouched" ;;
+        *) echo "GitLab tag creation failed (HTTP $code)"; exit 1 ;;
+      esac
+  rules:
+    - if: $CI_COMMIT_BRANCH == "stable"
