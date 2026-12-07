@@ -3,6 +3,20 @@ stages:
   - package
   - publish
 
+workflow:
+  rules:
+    # MR pipelines (version_reconcile runs on them).
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    # The GitLab tag that publish_github_stable creates via the REST API
+    # spawns its own tag pipeline (GitLab creates pipelines for newly
+    # created tags), which would rebuild and re-upload identical
+    # artifacts. Skip API-created tag pipelines; manual/legacy tag
+    # pushes (pipeline source "push") keep working.
+    - if: '$CI_PIPELINE_SOURCE == "api" && $CI_COMMIT_TAG'
+      when: never
+    - if: '$CI_COMMIT_TAG'
+    - if: '$CI_COMMIT_BRANCH'
+
 variables:
   CARGO_HOME: $CI_PROJECT_DIR/.cargo
   PACKAGE_NAME: "jipipe-launcher"
@@ -54,6 +68,7 @@ launcher_ci_base_image:
 build:linux:
   stage: build
   script:
+    - export LAUNCHER_PUBLISH_VERSION="$(bash ci/publish_version.sh)"
     - cargo build --release --features stable
     - cp target/release/jipipe-launcher jipipe-launcher-stable-linux-x64
     - cargo build --release --features volvox
@@ -73,6 +88,10 @@ build:windows:
   tags:
     - windows
   script:
+    - |
+      # PowerShell mirror of ci/publish_version.sh (no bash on the runner).
+      $cargoVersion = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"$').Matches[0].Groups[1].Value
+      $env:LAUNCHER_PUBLISH_VERSION = $cargoVersion.Substring(0, $cargoVersion.LastIndexOf('.')) + ".$env:CI_PIPELINE_IID"
     - cargo build --release --features stable
     - copy target\release\jipipe-launcher.exe jipipe-launcher-stable-win64.exe
     - cargo build --release --features volvox
@@ -92,6 +111,7 @@ build:macos:
   tags:
     - macos
   script:
+    - export LAUNCHER_PUBLISH_VERSION="$(bash ci/publish_version.sh)"
     - cargo build --release --features stable
     - cp target/release/jipipe-launcher jipipe-launcher-stable-macos
     - cargo build --release --features volvox
@@ -106,11 +126,46 @@ build:macos:
       - .cargo/
       - target/
 
+# Per-MR version reconciliation (design §2a, jipipe-3 pattern): the bump
+# comes ONLY from the MR's semver::* label; a missing or conflicting label
+# fails the job. After a reconciliation the job exits non-zero on purpose:
+# the push retriggers the pipeline and the rerun reaches the fixpoint. The
+# push credential is the masked, NON-protected Developer-role project
+# access token in VERSION_RECONCILE_TOKEN (protected variables do not
+# reach MR pipelines).
+version_reconcile:
+  stage: build
+  image: python:3.12-slim
+  interruptible: true
+  # NO retry: a retry would re-commit the same correction on the old head
+  # and push a non-fast-forward. The push-triggered pipeline is the rerun.
+  variables:
+    GIT_DEPTH: 0
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "master" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME == "master"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "master"'
+  script:
+    - apt-get update -qq && apt-get install -y -qq git > /dev/null
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
+    - git fetch -q origin master
+    # Checkout the exact source head in both default and merged-results
+    # modes; the bot commits on top and pushes HEAD.
+    - git fetch -q origin "$CI_MERGE_REQUEST_SOURCE_BRANCH_NAME"
+    - git checkout -q -B "$CI_MERGE_REQUEST_SOURCE_BRANCH_NAME" "origin/$CI_MERGE_REQUEST_SOURCE_BRANCH_NAME"
+    - python3 ci/reconcile.py
+      --source-branch "$CI_MERGE_REQUEST_SOURCE_BRANCH_NAME"
+      --target-branch "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
+      --mr-iid "$CI_MERGE_REQUEST_IID"
+      --project-id "$CI_PROJECT_ID"
+      --gitlab-url "$CI_API_V4_URL"
+
 package:linux:
   stage: package
   needs:
     - build:linux
   script:
+    - export LAUNCHER_PUBLISH_VERSION="$(bash ci/publish_version.sh)"
     - chmod +x jipipe-launcher-stable-linux-x64 jipipe-volvox-launcher-linux-x64
     - tar -czf jipipe-launcher-stable-linux-x64.tar.gz jipipe-launcher-stable-linux-x64
     - tar -czf jipipe-volvox-launcher-linux-x64.tar.gz jipipe-volvox-launcher-linux-x64
@@ -123,9 +178,7 @@ package:linux:
       - jipipe-volvox-launcher-linux-x64.tar.gz
       - jipipe-volvox-launcher-linux-x64.AppImage
     expire_in: 1 week
-  only:
-    - tags
-    - master
+  only: [tags, master, stable]
 
 package:windows:
   stage: package
@@ -134,6 +187,11 @@ package:windows:
   needs:
     - build:windows
   script:
+    - |
+      # PowerShell mirror of ci/publish_version.sh (no bash on the runner).
+      $cargoVersion = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"$').Matches[0].Groups[1].Value
+      $publishVersion = $cargoVersion.Substring(0, $cargoVersion.LastIndexOf('.')) + ".$env:CI_PIPELINE_IID"
+      $env:LAUNCHER_PUBLISH_VERSION = $publishVersion
     # The volvox installer/portable keep the LEGACY installed exe name
     # (JIPipeLauncher install dir, jipipe-launcher-win64.exe): the volvox
     # product is the successor of the snapshot launcher and upgrades such
@@ -142,8 +200,8 @@ package:windows:
     - copy jipipe-volvox-launcher-win64.exe packaging\nsis\jipipe-launcher-win64.exe
     - powershell Compress-Archive -Path jipipe-launcher-stable-win64.exe -DestinationPath jipipe-launcher-stable-win64.zip
     - powershell Compress-Archive -Path jipipe-volvox-launcher-win64.exe -DestinationPath jipipe-volvox-launcher-win64.zip
-    - makensis -V2 "-DAPPNAME=JIPipe Stable Launcher" "-DEXENAME=jipipe-launcher-stable-win64.exe" "-DINSTALLDIRNAME=JIPipeLauncherStable" "-DREGROOTNAME=JIPipeLauncherStable" "-DUNINSTALLID=JIPipeLauncherStable" "-DPRODUCTSHORTCUT=JIPipe" "-DIMAGEJSHORTCUT=ImageJ (JIPipe)" "-DOUTFILEBASE=jipipe-launcher-stable-win64-installer" "-DAPPDESCRIPTION=Launcher for stable JIPipe releases" packaging\nsis\jipipe-launcher.nsi
-    - makensis -V2 "-DAPPNAME=JIPipe Volvox Launcher" "-DEXENAME=jipipe-launcher-win64.exe" "-DPRODUCTSHORTCUT=JIPipe Volvox" "-DIMAGEJSHORTCUT=ImageJ (JIPipe Volvox)" "-DICONFILE=jipipe-volvox.ico" "-DOUTFILEBASE=jipipe-volvox-launcher-win64-installer" -DREMOVELEGACYSNAPSHOTSHORTCUTS packaging\nsis\jipipe-launcher.nsi
+    - makensis -V2 "-DAPPVERSION=$publishVersion" "-DAPPNAME=JIPipe Stable Launcher" "-DEXENAME=jipipe-launcher-stable-win64.exe" "-DINSTALLDIRNAME=JIPipeLauncherStable" "-DREGROOTNAME=JIPipeLauncherStable" "-DUNINSTALLID=JIPipeLauncherStable" "-DPRODUCTSHORTCUT=JIPipe" "-DIMAGEJSHORTCUT=ImageJ (JIPipe)" "-DOUTFILEBASE=jipipe-launcher-stable-win64-installer" "-DAPPDESCRIPTION=Launcher for stable JIPipe releases" packaging\nsis\jipipe-launcher.nsi
+    - makensis -V2 "-DAPPVERSION=$publishVersion" "-DAPPNAME=JIPipe Volvox Launcher" "-DEXENAME=jipipe-launcher-win64.exe" "-DPRODUCTSHORTCUT=JIPipe Volvox" "-DIMAGEJSHORTCUT=ImageJ (JIPipe Volvox)" "-DICONFILE=jipipe-volvox.ico" "-DOUTFILEBASE=jipipe-volvox-launcher-win64-installer" -DREMOVELEGACYSNAPSHOTSHORTCUTS packaging\nsis\jipipe-launcher.nsi
     - move packaging\nsis\jipipe-launcher-stable-win64-installer.exe jipipe-launcher-stable-win64-installer.exe
     - move packaging\nsis\jipipe-volvox-launcher-win64-installer.exe jipipe-volvox-launcher-win64-installer.exe
   artifacts:
@@ -153,9 +211,7 @@ package:windows:
       - jipipe-volvox-launcher-win64.zip
       - jipipe-volvox-launcher-win64-installer.exe
     expire_in: 1 week
-  only:
-    - tags
-    - master
+  only: [tags, master, stable]
 
 package:macos:
   stage: package
@@ -164,6 +220,7 @@ package:macos:
   needs:
     - build:macos
   script:
+    - export LAUNCHER_PUBLISH_VERSION="$(bash ci/publish_version.sh)"
     - chmod +x jipipe-launcher-stable-macos jipipe-volvox-launcher-macos
     - bash packaging/build-macos-app.sh stable
     - bash packaging/build-macos-app.sh volvox
@@ -172,9 +229,7 @@ package:macos:
       - jipipe-launcher-stable-macos.zip
       - jipipe-volvox-launcher-macos.zip
     expire_in: 1 week
-  only:
-    - tags
-    - master
+  only: [tags, master, stable]
 
 publish:linux:
   stage: publish
@@ -187,7 +242,17 @@ publish:linux:
         echo "Create a masked CI/CD variable containing a GitLab project access token with api scope."
         exit 1
       fi
-    - VERSION="${CI_COMMIT_TAG:-snapshot${CI_PIPELINE_IID}}"
+    - |
+      # tag → the tag itself (legacy manual flow); stable → the publish
+      # version X.Y.IID; otherwise the snapshot mirror naming (never
+      # advertised for self-update).
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        VERSION="$CI_COMMIT_TAG"
+      elif [ "$CI_COMMIT_BRANCH" = "stable" ]; then
+        VERSION="$(bash ci/publish_version.sh)"
+      else
+        VERSION="snapshot${CI_PIPELINE_IID}"
+      fi
     - |
       # Uploads must fail the job loudly: curl exits 0 on a 3xx redirect
       # even with --fail-with-body (work item #10), so the HTTP status is
@@ -280,9 +345,7 @@ publish:linux:
       - jipipe-volvox-launcher-linux-x64.AppImage
       - jipipe-volvox-launcher-linux-x64.AppImage.sha256
     expire_in: 1 month
-  only:
-    - tags
-    - master
+  only: [tags, master, stable]
 
 publish:windows:
   stage: publish
@@ -298,12 +361,6 @@ publish:windows:
         exit 1
       }
     - |
-      if ($env:CI_COMMIT_TAG) {
-        $VERSION = $env:CI_COMMIT_TAG
-      } else {
-        $VERSION = "snapshot$env:CI_PIPELINE_IID"
-      }
-    - |
       # Uploads must fail the job loudly: curl exits 0 on a 3xx redirect
       # even with --fail-with-body (work item #10), so the HTTP status is
       # checked explicitly and the upload is NEVER followed (-L would walk
@@ -315,7 +372,9 @@ publish:windows:
       # resolved HERE as a PowerShell variable: $env:VERSION does not
       # exist (the runner exports CI_* variables, not VERSION), and an
       # empty version segment produced a 400 (work item #11).
-      $version = if ($env:CI_COMMIT_TAG) { $env:CI_COMMIT_TAG } else { "snapshot$env:CI_PIPELINE_IID" }
+      $cargoVersion = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"$').Matches[0].Groups[1].Value
+      $publishVersion = $cargoVersion.Substring(0, $cargoVersion.LastIndexOf('.')) + ".$env:CI_PIPELINE_IID"
+      $version = if ($env:CI_COMMIT_TAG) { $env:CI_COMMIT_TAG } elseif ($env:CI_COMMIT_BRANCH -eq "stable") { $publishVersion } else { "snapshot$env:CI_PIPELINE_IID" }
       $base = "$env:CI_API_V4_URL/projects/$env:CI_PROJECT_ID/packages/generic/$env:PACKAGE_NAME/$version"
       function Show-Body($file) { if (Test-Path "$file") { Get-Content "$file" }; Remove-Item "$file" -ErrorAction SilentlyContinue }
       function Upload-Checked($src, $dest) {
@@ -354,9 +413,7 @@ publish:windows:
       - jipipe-volvox-launcher-win64.zip.sha256
       - jipipe-volvox-launcher-win64-installer.exe.sha256
     expire_in: 1 month
-  only:
-    - tags
-    - master
+  only: [tags, master, stable]
 
 publish:macos:
   stage: publish
@@ -371,7 +428,17 @@ publish:macos:
         echo "Create a masked CI/CD variable containing a GitLab project access token with api scope."
         exit 1
       fi
-    - VERSION="${CI_COMMIT_TAG:-snapshot${CI_PIPELINE_IID}}"
+    - |
+      # tag → the tag itself (legacy manual flow); stable → the publish
+      # version X.Y.IID; otherwise the snapshot mirror naming (never
+      # advertised for self-update).
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        VERSION="$CI_COMMIT_TAG"
+      elif [ "$CI_COMMIT_BRANCH" = "stable" ]; then
+        VERSION="$(bash ci/publish_version.sh)"
+      else
+        VERSION="snapshot${CI_PIPELINE_IID}"
+      fi
     - |
       # Uploads must fail the job loudly: curl exits 0 on a 3xx redirect
       # even with --fail-with-body (work item #10), so the HTTP status is
@@ -454,6 +521,173 @@ publish:macos:
       - jipipe-volvox-launcher-macos.zip
       - jipipe-volvox-launcher-macos.zip.sha256
     expire_in: 1 month
-  only:
-    - tags
-    - master
+  only: [tags, master, stable]
+
+# GitHub mirror + release publishing (design: GitHub-first release
+# platform). Both publish_github_* jobs need sync_github_repo because
+# `gh release create --target "$CI_COMMIT_SHA"` requires the commit to
+# exist on GitHub before it can succeed.
+
+sync_github_repo:
+  stage: publish
+  # One-way mirror: GitLab master is the single source of truth; nothing
+  # ever writes to GitHub except this push.
+  variables:
+    # Full clone: a shallow client cannot push master to a remote that
+    # does not share its ancestry (jipipe-3 lesson).
+    GIT_DEPTH: "0"
+  script:
+    - |
+      if [ -z "$GH_TOKEN" ]; then
+        echo "GH_TOKEN is not set."
+        echo "Create a masked CI/CD variable containing a GitHub fine-grained PAT with 'Contents: Read and write' on applied-systems-biology/jipipe-launcher."
+        exit 1
+      fi
+    - git config user.name "JIPipe Launcher CI"
+    - git config user.email "ci@jipipe.hki-jena.de"
+    - git remote add github "https://x-access-token:${GH_TOKEN}@github.com/applied-systems-biology/jipipe-launcher.git"
+    - |
+      # GitLab CI checks out a detached HEAD; push the checked-out commit
+      # to the branch the pipeline ran on. --force is defense in depth
+      # (jipipe-3 pattern); normally these are fast-forwards.
+      if [ "$CI_COMMIT_BRANCH" = "stable" ]; then
+        git push --force github HEAD:stable
+      else
+        git push --force github HEAD:master
+      fi
+    - git push --force --tags github
+    - echo "Synced $CI_COMMIT_BRANCH and tags to GitHub"
+  rules:
+    - if: $CI_COMMIT_BRANCH == "master"
+    - if: $CI_COMMIT_BRANCH == "stable"
+
+publish_github_rolling:
+  stage: publish
+  needs:
+    - job: sync_github_repo
+    - job: "package:linux"
+      artifacts: true
+    - job: "package:windows"
+      artifacts: true
+    - job: "package:macos"
+      artifacts: true
+  script:
+    - VERSION="$(bash ci/publish_version.sh)"
+    - |
+      # Ordering guard: an older master pipeline must never overwrite a
+      # newer rolling prerelease of the same X.Y line (jipipe-3 pattern).
+      XY="${VERSION%.*}"
+      MY_IID="${VERSION##*.}"
+      NEWEST_PUBLISHED_IID="$(
+        gh release list --repo applied-systems-biology/jipipe-launcher --limit 100 \
+          --json tagName --jq '.[].tagName' 2>/dev/null \
+          | grep "^${XY}\.[0-9]*$" | grep -o "[0-9]*$" | sort -n | tail -n 1 || true
+      )"
+      if [ -n "$NEWEST_PUBLISHED_IID" ] && [ "$NEWEST_PUBLISHED_IID" -gt "$MY_IID" ]; then
+        echo "A newer rolling prerelease ($XY.$NEWEST_PUBLISHED_IID) already exists; skipping."
+        exit 0
+      fi
+    - |
+      # Idempotent re-runs: delete-and-recreate the same version.
+      if gh release view "$VERSION" --repo applied-systems-biology/jipipe-launcher >/dev/null 2>&1; then
+        echo "Existing release $VERSION found; deleting before recreate"
+        gh release delete "$VERSION" --repo applied-systems-biology/jipipe-launcher --yes
+      fi
+    - |
+      # The frozen asset contract (design Global Constraints); every asset
+      # gets a <name>.sha256 sidecar with exactly this name - the CMS
+      # sha256-sibling matcher depends on it.
+      FILES="jipipe-launcher-stable-linux-x64.tar.gz jipipe-launcher-stable-linux-x64.AppImage jipipe-volvox-launcher-linux-x64.tar.gz jipipe-volvox-launcher-linux-x64.AppImage jipipe-launcher-stable-win64.zip jipipe-launcher-stable-win64-installer.exe jipipe-volvox-launcher-win64.zip jipipe-volvox-launcher-win64-installer.exe jipipe-launcher-stable-macos.zip jipipe-volvox-launcher-macos.zip"
+      for f in $FILES; do
+        test -f "$f" || { echo "Missing packaged artifact: $f"; exit 1; }
+        sha256_of() {
+          if command -v sha256sum > /dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+          else shasum -a 256 "$1" | cut -d' ' -f1; fi
+        }
+        sha256_of "$f" > "$f.sha256"
+      done
+    - |
+      test -n "${GH_TOKEN:-}" || { echo "GH_TOKEN is not set."; exit 1; }
+      gh release create "$VERSION" \
+        --repo applied-systems-biology/jipipe-launcher \
+        --prerelease \
+        --target "$CI_COMMIT_SHA" \
+        --title "JIPipe Launcher $VERSION (rolling)" \
+        --notes "Rolling build $VERSION of the JIPipe launchers (both channels' flavors). Stable releases are published from the stable branch."
+      for f in $FILES; do
+        gh release upload "$VERSION" "$f" "$f.sha256" --repo applied-systems-biology/jipipe-launcher
+      done
+    - |
+      # Verify every expected asset is present.
+      FOUND="$(gh release view "$VERSION" --repo applied-systems-biology/jipipe-launcher --json assets --jq '.assets[].name' | sort)"
+      for f in $FILES; do
+        echo "$FOUND" | grep -qx "$f" || { echo "Missing GitHub asset: $f"; exit 1; }
+        echo "$FOUND" | grep -qx "$f.sha256" || { echo "Missing GitHub asset: $f.sha256"; exit 1; }
+      done
+      echo "Done. Rolling prerelease: https://github.com/applied-systems-biology/jipipe-launcher/releases/tag/$VERSION"
+  rules:
+    - if: $CI_COMMIT_BRANCH == "master"
+
+publish_github_stable:
+  stage: publish
+  needs:
+    - job: sync_github_repo
+    - job: "package:linux"
+      artifacts: true
+    - job: "package:windows"
+      artifacts: true
+    - job: "package:macos"
+      artifacts: true
+  script:
+    - VERSION="$(bash ci/publish_version.sh)"
+    - |
+      # Idempotent re-runs: delete-and-recreate the same version.
+      if gh release view "$VERSION" --repo applied-systems-biology/jipipe-launcher >/dev/null 2>&1; then
+        echo "Existing release $VERSION found; deleting before recreate"
+        gh release delete "$VERSION" --repo applied-systems-biology/jipipe-launcher --yes
+      fi
+    - |
+      # The frozen asset contract (design Global Constraints); every asset
+      # gets a <name>.sha256 sidecar with exactly this name - the CMS
+      # sha256-sibling matcher depends on it.
+      FILES="jipipe-launcher-stable-linux-x64.tar.gz jipipe-launcher-stable-linux-x64.AppImage jipipe-volvox-launcher-linux-x64.tar.gz jipipe-volvox-launcher-linux-x64.AppImage jipipe-launcher-stable-win64.zip jipipe-launcher-stable-win64-installer.exe jipipe-volvox-launcher-win64.zip jipipe-volvox-launcher-win64-installer.exe jipipe-launcher-stable-macos.zip jipipe-volvox-launcher-macos.zip"
+      for f in $FILES; do
+        test -f "$f" || { echo "Missing packaged artifact: $f"; exit 1; }
+        sha256_of() {
+          if command -v sha256sum > /dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+          else shasum -a 256 "$1" | cut -d' ' -f1; fi
+        }
+        sha256_of "$f" > "$f.sha256"
+      done
+    - |
+      test -n "${GH_TOKEN:-}" || { echo "GH_TOKEN is not set."; exit 1; }
+      gh release create "$VERSION" \
+        --repo applied-systems-biology/jipipe-launcher \
+        --target "$CI_COMMIT_SHA" \
+        --title "JIPipe Launcher $VERSION (stable)" \
+        --notes "JIPipe Launcher $VERSION stable release."
+      for f in $FILES; do
+        gh release upload "$VERSION" "$f" "$f.sha256" --repo applied-systems-biology/jipipe-launcher
+      done
+    - |
+      # Verify every expected asset is present.
+      FOUND="$(gh release view "$VERSION" --repo applied-systems-biology/jipipe-launcher --json assets --jq '.assets[].name' | sort)"
+      for f in $FILES; do
+        echo "$FOUND" | grep -qx "$f" || { echo "Missing GitHub asset: $f"; exit 1; }
+        echo "$FOUND" | grep -qx "$f.sha256" || { echo "Missing GitHub asset: $f.sha256"; exit 1; }
+      done
+      echo "Done. Stable release: https://github.com/applied-systems-biology/jipipe-launcher/releases/tag/$VERSION"
+    - |
+      # Tag the release on GitLab too (PACKAGE_UPLOAD_TOKEN has api scope).
+      code=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+        --header "PRIVATE-TOKEN: $PACKAGE_UPLOAD_TOKEN" \
+        --request POST \
+        --data "tag_name=$VERSION&ref=$CI_COMMIT_SHA" \
+        "$CI_API_V4_URL/projects/$CI_PROJECT_ID/repository/tags")
+      case "$code" in
+        201) echo "GitLab tag $VERSION created" ;;
+        409|400) echo "GitLab tag $VERSION already exists; leaving it untouched" ;;
+        *) echo "GitLab tag creation failed (HTTP $code)"; exit 1 ;;
+      esac
+  rules:
+    - if: $CI_COMMIT_BRANCH == "stable"

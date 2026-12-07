@@ -60,7 +60,11 @@
 
 ;-------------------------------------------------------------------------------
 ; Constants
-!define APPVERSION "2.2.0"
+; The publish version. CI release pipelines pass it via -DAPPVERSION=X.Y.IID
+; (see .gitlab-ci.yml); the 0.0.0 default is only for local manual builds.
+!ifndef APPVERSION
+!define APPVERSION "0.0.0"
+!endif
 !define COMPANYNAME "HKI Jena"
 !define COPYRIGHT "Copyright (c) 2024 HKI Jena"
 
@@ -75,12 +79,12 @@ ShowInstDetails show
 
 ;-------------------------------------------------------------------------------
 ; Version Info
-VIProductVersion "2.2.0.0"
+VIProductVersion "${APPVERSION}.0"
 VIAddVersionKey "ProductName" "${APPNAME}"
 VIAddVersionKey "ProductVersion" "${APPVERSION}"
 VIAddVersionKey "FileDescription" "${APPDESCRIPTION}"
 VIAddVersionKey "LegalCopyright" "${COPYRIGHT}"
-VIAddVersionKey "FileVersion" "2.2.0.0"
+VIAddVersionKey "FileVersion" "${APPVERSION}.0"
 
 ;-------------------------------------------------------------------------------
 ; Modern UI Appearance

@@ -14,6 +14,17 @@ fn main() {
         ),
         _ => {}
     }
+    // Forward the CI publish version (X.Y.IID) to the crate: self_update
+    // compares CURRENT_VERSION against the CMS-advertised version, so the
+    // binary must carry the exact published version, not the manifest
+    // placeholder.
+    println!("cargo:rerun-if-env-changed=LAUNCHER_PUBLISH_VERSION");
+    // rerun-if-env-changed disables cargo's default any-change rerun of the
+    // build script; keep the embedded icon fresh on .ico edits.
+    println!("cargo:rerun-if-changed=packaging/nsis/icons");
+    if let Some(v) = std::env::var_os("LAUNCHER_PUBLISH_VERSION") {
+        println!("cargo:rustc-env=LAUNCHER_PUBLISH_VERSION={}", v.to_string_lossy());
+    }
     let icon = if volvox {
         "packaging/nsis/icons/jipipe-volvox.ico"
     } else {

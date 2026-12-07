@@ -35,7 +35,9 @@ else
     exit 1
 fi
 
-APPVERSION="2.2.0"
+# The publish version. CI sets LAUNCHER_PUBLISH_VERSION (X.Y.IID);
+# 0.0.0 is only for local manual builds.
+APPVERSION="${LAUNCHER_PUBLISH_VERSION:-0.0.0}"
 
 BUNDLE_DIR="${APP_NAME}.app"
 
