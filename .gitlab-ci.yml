@@ -112,6 +112,36 @@ build:macos:
       - .cargo/
       - target/
 
+# Per-MR version reconciliation (design §2a, jipipe-3 pattern): the bump
+# comes ONLY from the MR's semver::* label; a missing or conflicting label
+# fails the job. After a reconciliation the job exits non-zero on purpose:
+# the push retriggers the pipeline and the rerun reaches the fixpoint. The
+# push credential is the masked, NON-protected Developer-role project
+# access token in VERSION_RECONCILE_TOKEN (protected variables do not
+# reach MR pipelines).
+version_reconcile:
+  stage: build
+  image: python:3.12-slim
+  interruptible: true
+  # NO retry: a retry would re-commit the same correction on the old head
+  # and push a non-fast-forward. The push-triggered pipeline is the rerun.
+  variables:
+    GIT_DEPTH: 0
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "master" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME == "master"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "master"'
+  script:
+    - apt-get update -qq && apt-get install -y -qq git > /dev/null
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
+    - git fetch -q origin master
+    - python3 ci/reconcile.py
+      --source-branch "$CI_MERGE_REQUEST_SOURCE_BRANCH_NAME"
+      --target-branch "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
+      --mr-iid "$CI_MERGE_REQUEST_IID"
+      --project-id "$CI_PROJECT_ID"
+      --gitlab-url "$CI_API_V4_URL"
+
 package:linux:
   stage: package
   needs:
