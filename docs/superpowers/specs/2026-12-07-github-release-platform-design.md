@@ -242,8 +242,10 @@ pipeline and exported to every packaging step:
   `snapshot<IID>` packages there; translating that naming is not worth it —
   GitHub-only).
 - `launcherVersion` = release tag (`X.Y.IID`).
-- **Caching:** `@Cacheable` with launcher-specific cache names, same pattern
-  as `latest_github_release`.
+- **Caching:** the launcher lookups run inside the already-`@Cacheable`
+  channel methods (`latest_volvox_release` / `latest_stable_release`), so they
+  inherit that caching; no separate launcher cache is needed (a plan
+  resolution of the builder check — one lookup per flavor per cache TTL).
 - **Tests:** unit tests for flavor resolution and both fallback chains
   (mocked `RestTemplate`, as the existing tests do).
 
