@@ -229,6 +229,8 @@ git commit -m "feat: ci/publish_version.sh computes the X.Y.IID publish version"
 
 - [ ] **Step 2: Add `stable` to the `only:` lists** of `package:linux`, `package:windows`, `package:macos`, `publish:linux`, `publish:windows`, `publish:macos` — each becomes `only: [tags, master, stable]`. (`build:*` jobs have no `only:` and keep running everywhere; `launcher_ci_base_image` keeps its rules — stable pipelines never rebuild the shared image.)
 
+- [ ] **Step 2b: Export the version in the packaging jobs too** (separate CI jobs, separate shells — the build-job export does not carry over): as the first script line of `package:linux` and `package:macos` add the same `- export LAUNCHER_PUBLISH_VERSION="$(bash ci/publish_version.sh)"`; in `package:windows` add the same PowerShell mirror as Step 1. Then pass the version into the NSIS invocations in `package:windows`: both `makensis` commands gain `-DAPPVERSION=$publishVersion` (the PowerShell variable from the mirror snippet) as their first `-D` argument — Task 2's `!ifndef` guard consumes it, `VIProductVersion`/`FileVersion` follow automatically. (`build-macos-app.sh` in `package:macos` reads the exported env directly; `build-appimage.sh` embeds no version.)
+
 - [ ] **Step 3: Branch-aware version in `publish:linux` and `publish:macos`.** Replace `- VERSION="${CI_COMMIT_TAG:-snapshot${CI_PIPELINE_IID}}"` with:
 
 ```yaml
