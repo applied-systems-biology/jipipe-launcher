@@ -265,6 +265,17 @@ pipeline and exported to every packaging step:
    packaging manual bumps, push tag) is retired and the README release
    section rewritten.
 
+Verification steps (final-review recommendation):
+
+- First master push after rollout produces a rolling prerelease `X.Y.IID`
+  on GitHub; dry-run the reconciler once against a real MR with a
+  deliberately stale base before trusting auto-bump (it is the one headline
+  feature with no end-to-end evidence yet).
+- First promotion produces the full release + GitLab tag + **exactly one**
+  pipeline (the `workflow:` rules must have skipped the API-created tag
+  pipeline — confirm no duplicate package files appear in the GitLab
+  package).
+
 ## Operational notes
 
 - The CMS's GitHub API traffic: one `/repos/…/releases` listing per channel
