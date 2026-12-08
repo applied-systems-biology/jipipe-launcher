@@ -231,6 +231,44 @@ package:macos:
     expire_in: 1 week
   only: [tags, master, stable]
 
+# Diagnostic for the asb-git package-upload 302 flake (pipelines #54, #59):
+# N GET requests against the real package-registry endpoint, one FRESH
+# curl process each (connection reuse is part of the flake), logging the
+# HTTP status and the Server header. A GET to a non-existent file
+# creates nothing, so the probe has no side effects: HTTP 404 = the
+# token authenticates and the node is healthy; HTTP 302 = the node
+# rejected the auth (the flake). If the 302s cluster on one server
+# signature, a specific backend node is rejecting token auth; if they
+# scatter, the fault is load-balancer-level.
+publish_302_probe:
+  stage: publish
+  resource_group: jipipe-launcher-package-registry
+  script:
+    - |
+      if [ -z "$PACKAGE_UPLOAD_TOKEN" ]; then
+        echo "PACKAGE_UPLOAD_TOKEN is not set."
+        exit 1
+      fi
+    - |
+      N="${PROBE_ATTEMPTS:-40}"
+      BASE="$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/jipipe-launcher/$CI_PIPELINE_IID"
+      hdr="$(mktemp)"
+      echo "Probing $N authenticated GETs against $BASE (404 = healthy, 302 = auth rejected)"
+      for i in $(seq 1 "$N"); do
+        code="$(curl --silent \
+          --header "PRIVATE-TOKEN: $PACKAGE_UPLOAD_TOKEN" \
+          -D "$hdr" -o /dev/null --write-out '%{http_code}' \
+          "$BASE/302probe-does-not-exist" 2>/dev/null)"
+        srv="$(grep -i '^server:' "$hdr" | tail -n 1 | tr -d '\r')"
+        echo "attempt $i: HTTP $code | ${srv:-no-server-header} | runner=$(hostname)"
+        sleep 2
+      done
+      rm -f "$hdr"
+      echo "probe done: count the 302s and their server signatures above"
+  rules:
+    - if: $CI_COMMIT_BRANCH == "master"
+  needs: []
+
 publish:linux:
   stage: publish
   # Serialize the GitLab package-registry uploads: concurrent uploads of
