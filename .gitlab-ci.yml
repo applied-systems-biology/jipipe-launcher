@@ -233,6 +233,12 @@ package:macos:
 
 publish:linux:
   stage: publish
+  # Serialize the GitLab package-registry uploads: concurrent uploads of
+  # the same package version (three OS jobs in one pipeline) intermittently
+  # fail with an HTTP 302 to the sign-in page (observed on pipelines #49
+  # and #54); one at a time never did. jipipe-3 uses the same mechanism
+  # for its publication jobs.
+  resource_group: jipipe-launcher-package-registry
   needs:
     - package:linux
   script:
@@ -351,6 +357,9 @@ publish:windows:
   stage: publish
   tags:
     - windows
+  # Same resource group as publish:linux/macos: serialize the package
+  # uploads (concurrent same-version uploads hit HTTP 302 flakiness).
+  resource_group: jipipe-launcher-package-registry
   needs:
     - package:windows
   script:
@@ -419,6 +428,9 @@ publish:macos:
   stage: publish
   tags:
     - macos
+  # Same resource group as publish:linux/windows: serialize the package
+  # uploads (concurrent same-version uploads hit HTTP 302 flakiness).
+  resource_group: jipipe-launcher-package-registry
   needs:
     - package:macos
   script:
@@ -548,12 +560,15 @@ sync_github_repo:
     - git remote add github "https://x-access-token:${GH_TOKEN}@github.com/applied-systems-biology/jipipe-launcher.git"
     - |
       # GitLab CI checks out a detached HEAD; push the checked-out commit
-      # to the branch the pipeline ran on. --force is defense in depth
+      # to the branch the pipeline ran on. Fully-qualified dst refspec:
+      # a short "HEAD:stable" is ambiguous to git when the remote branch
+      # does not exist yet (first stable push), and git refuses to guess
+      # branch-vs-tag for a commit source. --force is defense in depth
       # (jipipe-3 pattern); normally these are fast-forwards.
       if [ "$CI_COMMIT_BRANCH" = "stable" ]; then
-        git push --force github HEAD:stable
+        git push --force github HEAD:refs/heads/stable
       else
-        git push --force github HEAD:master
+        git push --force github HEAD:refs/heads/master
       fi
     - git push --force --tags github
     - echo "Synced $CI_COMMIT_BRANCH and tags to GitHub"
