@@ -8,11 +8,15 @@ workflow:
     # MR pipelines (version_reconcile runs on them).
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     # The GitLab tag that publish_github_stable creates via the REST API
-    # spawns its own tag pipeline (GitLab creates pipelines for newly
-    # created tags), which would rebuild and re-upload identical
-    # artifacts. Skip API-created tag pipelines; manual/legacy tag
-    # pushes (pipeline source "push") keep working.
-    - if: '$CI_PIPELINE_SOURCE == "api" && $CI_COMMIT_TAG'
+    # spawns its own tag pipeline, which would rebuild and re-upload
+    # identical artifacts (observed as pipeline #60 for tag 2.3.59). The
+    # API-created tag's pipeline carries source "push" - NOT "api" - so
+    # the source cannot discriminate it from a manual tag push. The
+    # reliable discriminator is the name: every CI-created tag is numeric
+    # semver X.Y.IID, and the manual tag-push release flow is retired
+    # (README), so skip pipelines for numeric tags entirely. Non-numeric
+    # tags (should one ever be pushed by hand) still pipeline.
+    - if: '$CI_COMMIT_TAG =~ /^[0-9]+\.[0-9]+\.[0-9]+$/'
       when: never
     - if: '$CI_COMMIT_TAG'
     - if: '$CI_COMMIT_BRANCH'

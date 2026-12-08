@@ -274,7 +274,11 @@ Verification steps (final-review recommendation):
 - First promotion produces the full release + GitLab tag + **exactly one**
   pipeline (the `workflow:` rules must have skipped the API-created tag
   pipeline — confirm no duplicate package files appear in the GitLab
-  package).
+  package). NOTE (learned on the first promotion, 2026-12-08): the
+  API-created tag's pipeline carries `source=push`, not `api`, so the
+  guard keys on the tag NAME (numeric semver `X.Y.IID` → never), not the
+  source; the first promotion violated this and ran pipeline #60 (full
+  duplicate rebuild + duplicate package files) before the fix.
 
 ## Operational notes
 
