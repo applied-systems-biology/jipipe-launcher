@@ -504,6 +504,17 @@ fn flatten_if_single_subdir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Resolves the staged macOS bundle directory inside `extract_dir` the same
+/// way the child does in [`staged_source`]: the one `*.app` directory found
+/// there, whatever its name (rename bridge #12), falling back to the
+/// compile-time [`crate::channel::MACOS_BUNDLE_NAME`] when zero or several
+/// `*.app` entries exist — the old behavior, so a genuinely broken archive
+/// still fails the existence check in [`download_and_stage`] with the
+/// existing error.
+fn resolve_staged_macos_bundle(extract_dir: &Path) -> PathBuf {
+    single_app_bundle(extract_dir).unwrap_or_else(|| extract_dir.join(channel::MACOS_BUNDLE_NAME))
+}
+
 /// Downloads, verifies and stages the artifact of `plan` for the running
 /// install form.
 ///
@@ -630,10 +641,11 @@ pub fn download_and_stage(
                 cleanup_staging(&root);
                 return Err(e);
             }
-            // The apply item is the staged bundle directory itself (the
-            // thing [`staged_source`] resolves); it must be present in the
-            // archive.
-            let bundle = extract_dir.join(channel::MACOS_BUNDLE_NAME);
+            // The apply item is the staged bundle directory itself — the
+            // thing [`staged_source`] resolves — located by name (rename
+            // bridge #12), with the constant name as fallback so a
+            // genuinely broken archive still errors below.
+            let bundle = resolve_staged_macos_bundle(&extract_dir);
             if !bundle.is_dir() {
                 cleanup_staging(&root);
                 return Err(format!(
@@ -2507,6 +2519,59 @@ mod tests {
             staged_child_image(InstallForm::MacosBundle, &staging),
             bundle.join("Contents/MacOS").join(channel::MACOS_EXE_NAME),
             "the child runs the found bundle's inner binary"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolve_staged_macos_bundle_uses_the_found_bundle() {
+        // Parent side of the rename bridge: the archive's only .app
+        // directory wins, whatever its name — a zip carrying the renamed
+        // `JIPipe.app` must stage as the update item instead of being
+        // rejected as "Staged bundle ... is missing after extraction".
+        let dir = scratch("resolve-staged-found");
+        let extract = dir.join("extract");
+        let bundle = extract.join("JIPipe.app");
+        fs::create_dir_all(&bundle).unwrap();
+
+        assert_ne!(
+            bundle.file_name().unwrap().to_string_lossy(),
+            channel::MACOS_BUNDLE_NAME,
+            "precondition: the staged bundle must not carry the constant name"
+        );
+        assert_eq!(
+            resolve_staged_macos_bundle(&extract),
+            bundle,
+            "the found bundle becomes the staged path"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolve_staged_macos_bundle_falls_back_to_the_constant_name() {
+        // Inverse pin: no .app directory in the extract dir (a genuinely
+        // broken archive) resolves to the constant path — which the
+        // existence check in `download_and_stage` then reports as missing,
+        // the existing error path.
+        let dir = scratch("resolve-staged-fallback");
+        let extract = dir.join("extract");
+        fs::create_dir_all(&extract).unwrap();
+        touch(&extract, "artifact.zip");
+        assert_eq!(
+            resolve_staged_macos_bundle(&extract),
+            extract.join(channel::MACOS_BUNDLE_NAME),
+            "no *.app entry -> the constant-named path"
+        );
+
+        // A missing (unreadable) extract dir behaves the same.
+        let absent = dir.join("absent-extract");
+        assert_eq!(
+            resolve_staged_macos_bundle(&absent),
+            absent.join(channel::MACOS_BUNDLE_NAME)
         );
 
         let _ = fs::remove_dir_all(&dir);
