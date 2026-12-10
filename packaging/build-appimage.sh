@@ -27,7 +27,7 @@ fi
 # AppRun and the desktop file's Exec=).
 INNER="${BINARY%-linux-x64}"
 
-APPDIR="jipipe-launcher.AppDir"
+APPDIR="jipipe-appimage.AppDir"
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/bin"
 mkdir -p "$APPDIR/usr/share/applications"
@@ -44,7 +44,7 @@ exec "\$HERE/usr/bin/$INNER" "\$@"
 EOF
 chmod +x "$APPDIR/AppRun"
 
-cp "packaging/appimage/$DESKTOP" "$APPDIR/jipipe-launcher.desktop"
+cp "packaging/appimage/$DESKTOP" "$APPDIR/jipipe.desktop"
 
 mkdir -p "$APPDIR/usr/share/icons/hicolor/256x256/apps"
 cp "packaging/appimage/$ICON" "$APPDIR/usr/share/icons/hicolor/256x256/apps/$ICON"

@@ -148,12 +148,17 @@ are the primary download platform. One release carries BOTH channels' flavors:
 
 | Channel | Platform | Files |
 |---------|----------|-------|
-| stable | Linux | `jipipe-launcher-stable-linux-x64.tar.gz`, `jipipe-launcher-stable-linux-x64.AppImage` |
-| stable | Windows | `jipipe-launcher-stable-win64.zip`, `jipipe-launcher-stable-win64-installer.exe` |
-| stable | macOS | `jipipe-launcher-stable-macos.zip` |
-| volvox | Linux | `jipipe-volvox-launcher-linux-x64.tar.gz`, `jipipe-volvox-launcher-linux-x64.AppImage` |
-| volvox | Windows | `jipipe-volvox-launcher-win64.zip`, `jipipe-volvox-launcher-win64-installer.exe` |
-| volvox | macOS | `jipipe-volvox-launcher-macos.zip` |
+| stable | Linux | `jipipe-stable-linux-x64.tar.gz`, `jipipe-stable-linux-x64.AppImage` |
+| stable | Windows | `jipipe-stable-win64.zip`, `jipipe-stable-win64-installer.exe` |
+| stable | macOS | `jipipe-stable-macos.zip` |
+| volvox | Linux | `jipipe-volvox-linux-x64.tar.gz`, `jipipe-volvox-linux-x64.AppImage` |
+| volvox | Windows | `jipipe-volvox-win64.zip`, `jipipe-volvox-win64-installer.exe` |
+| volvox | macOS | `jipipe-volvox-macos.zip` |
+
+The macOS downloads install `JIPipe.app` (stable) and `JIPipe Volvox.app`
+(volvox); an existing install under the old bundle name is renamed in place
+at its first update after the rename release, so an existing Dock tile or
+alias must be dragged out once and re-added.
 
 The volvox product installs under the legacy layout (install dir
 `JIPipeLauncher`, exe `jipipe-launcher-win64.exe`), so its installer upgrades

@@ -566,7 +566,7 @@ impl LauncherApp {
                     ui.label(msg);
                     ui.add_space(10.0);
                     ui.label(
-                        egui::RichText::new("Continuing with JIPipe…")
+                        egui::RichText::new(format!("Continuing with {}…", channel::PRODUCT_NAME))
                             .color(palette.muted)
                             .small(),
                     );
@@ -970,6 +970,9 @@ impl LauncherApp {
 
             ui.label(egui::RichText::new("Mode").small().color(palette.muted));
             let is_jipipe = matches!(self.mode, LaunchMode::Jipipe);
+            // "JIPipe" here is the LAUNCH MODE name (JIPipe mode vs plain
+            // ImageJ mode), not the product name: it stays the same under
+            // both channels. Do NOT replace it with channel::PRODUCT_NAME.
             if ui.selectable_label(is_jipipe, "JIPipe").clicked() {
                 self.mode = LaunchMode::Jipipe;
             }
