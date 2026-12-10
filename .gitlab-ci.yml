@@ -689,7 +689,7 @@ publish_github_rolling:
         --prerelease \
         --target "$CI_COMMIT_SHA" \
         --title "JIPipe $VERSION (rolling)" \
-        --notes "Rolling build $VERSION of the JIPipe launchers (both channels' flavors). Stable releases are published from the stable branch."
+        --notes "Rolling build $VERSION of JIPipe (both channels' flavors). Stable releases are published from the stable branch."
       for f in $FILES; do
         gh release upload "$VERSION" "$f" "$f.sha256" --repo applied-systems-biology/jipipe-launcher
       done

@@ -14,3 +14,4 @@ appimagetool
 JIPipe Launcher.app/
 packaging/*.exe
 .worktrees/
+.DS_Store
