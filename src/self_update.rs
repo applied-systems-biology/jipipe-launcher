@@ -142,7 +142,7 @@ fn artifact_name(form: InstallForm) -> &'static str {
 /// * `LinuxAppImage` → the `$APPIMAGE` path (never `current_exe`, which points
 ///   into the read-only squashfs mount).
 /// * `MacosBundle` → the running executable's bundle root, three parents up
-///   (`…/JIPipe Launcher.app/Contents/MacOS/jipipe-launcher`).
+///   (`…/JIPipe Volvox.app/Contents/MacOS/jipipe-launcher`).
 ///
 /// `None` means the target cannot be resolved (missing `$APPIMAGE`, or too few
 /// parents for a bundle) — callers must skip.
@@ -155,7 +155,7 @@ pub fn resolve_target(
         InstallForm::Windows | InstallForm::LinuxBinary => Some(current_exe.to_path_buf()),
         InstallForm::LinuxAppImage => appimage.map(|p| p.to_path_buf()),
         InstallForm::MacosBundle => {
-            // …/JIPipe Launcher.app/Contents/MacOS/jipipe-launcher → bundle root
+            // …/JIPipe Volvox.app/Contents/MacOS/jipipe-launcher → bundle root
             // is three parents up.
             let contents = current_exe.parent()?;
             let bundle = contents.parent()?.parent()?;
@@ -250,7 +250,7 @@ pub fn select_plan(
 /// Tasks 5/7.
 ///
 /// `staged_path` is the item the apply step swaps into place: the executable
-/// / binary / AppImage file, or — for macOS — the new `JIPipe Launcher.app`
+/// / binary / AppImage file, or — for macOS — the new `JIPipe Volvox.app`
 /// bundle directory itself. `sha256` is the verified lowercase hex digest
 /// of the **downloaded artifact file** (the zip/AppImage/tar.gz), not of the
 /// extracted content.

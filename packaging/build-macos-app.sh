@@ -1,19 +1,21 @@
 #!/bin/bash
 # Builds one channel's macOS app bundle (work item #5). Usage:
-#   ./build-macos-app.sh stable   -> jipipe-launcher-stable-macos.zip
-#   ./build-macos-app.sh volvox   -> jipipe-volvox-launcher-macos.zip
+#   ./build-macos-app.sh stable   -> jipipe-stable-macos.zip
+#   ./build-macos-app.sh volvox   -> jipipe-volvox-macos.zip
 #
-# The volvox bundle keeps the LEGACY name and bundle id ("JIPipe
-# Launcher.app", org.hkijena.jipipe.launcher): it is the product the
-# snapshot launcher's self-update flow installs, and self-update replaces
-# the bundle at its running path.
+# Rename release (#12): the bundles carry the product names and ids:
+# "JIPipe.app" (org.hkijena.jipipe) for stable and "JIPipe Volvox.app"
+# (org.hkijena.jipipe.volvox) for volvox. The self-update flow is
+# name-agnostic since the update bridge: it finds the staged bundle by glob
+# (the single *.app directory in the extract dir) and installs it under that
+# bundle's own name, so archives with the old names keep applying.
 set -e
 
 CHANNEL="${1:?usage: build-macos-app.sh <stable|volvox>}"
 
 if [ "$CHANNEL" = "stable" ]; then
-    APP_NAME="JIPipe Stable Launcher"
-    BUNDLE_ID="org.hkijena.jipipe.launcher.stable"
+    APP_NAME="JIPipe"
+    BUNDLE_ID="org.hkijena.jipipe"
     # The CI artifact this script consumes...
     INPUT="jipipe-launcher-stable-macos"
     # ...and the executable name INSIDE the bundle (differs from the
@@ -21,15 +23,15 @@ if [ "$CHANNEL" = "stable" ]; then
     EXE="jipipe-launcher-stable"
     PRODUCT_LABEL="JIPipe"
     ICON="jipipe-launcher-stable.icns"
-    OUT="jipipe-launcher-stable-macos.zip"
+    OUT="jipipe-stable-macos.zip"
 elif [ "$CHANNEL" = "volvox" ]; then
-    APP_NAME="JIPipe Launcher"
-    BUNDLE_ID="org.hkijena.jipipe.launcher"
+    APP_NAME="JIPipe Volvox"
+    BUNDLE_ID="org.hkijena.jipipe.volvox"
     INPUT="jipipe-volvox-launcher-macos"
     EXE="jipipe-launcher"
     PRODUCT_LABEL="JIPipe Volvox"
     ICON="jipipe-volvox-launcher.icns"
-    OUT="jipipe-volvox-launcher-macos.zip"
+    OUT="jipipe-volvox-macos.zip"
 else
     echo "Unknown channel: $CHANNEL (expected stable or volvox)" >&2
     exit 1

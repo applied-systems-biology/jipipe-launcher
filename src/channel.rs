@@ -94,7 +94,7 @@ pub const APPIMAGE_NAME: &str = "jipipe-launcher-stable-linux-x64.AppImage";
 /// directory (zero or several: a genuinely broken archive still errors at
 /// apply time with the existing message).
 ///
-/// Rename release (#12): the updater is name-agnostic since the bridge,
+/// Rename release (#12): the updater is name-agnostic since the bridge:
 /// it finds the staged bundle by glob (the single `*.app` directory in
 /// the extract dir) and installs it under that bundle's own name, so the
 /// archive's bundle name may differ from this constant. The constant is
