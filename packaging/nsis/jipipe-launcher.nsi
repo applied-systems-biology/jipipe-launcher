@@ -13,18 +13,25 @@
 ;
 ;   volvox (the successor of the snapshot launcher - it INHERITS the legacy
 ;   install layout so an existing install is upgraded in place):
-;     makensis /DAPPNAME="JIPipe Volvox Launcher" /DEXENAME=jipipe-launcher-win64.exe
+;     makensis /DAPPNAME="JIPipe Volvox" /DEXENAME=jipipe-launcher-win64.exe
 ;              /DPRODUCTSHORTCUT="JIPipe Volvox" /DIMAGEJSHORTCUT="ImageJ (JIPipe Volvox)"
-;              /DICONFILE=jipipe-volvox.ico /DDISPLAYNAME="JIPipe Volvox Launcher"
-;              /DOUTFILEBASE=jipipe-volvox-launcher-win64-installer
+;              /DICONFILE=jipipe-volvox.ico
+;              /DOUTFILEBASE=jipipe-volvox-win64-installer
+;              /DAPPDESCRIPTION="Rolling releases of JIPipe (Volvox)"
 ;              /DREMOVELEGACYSNAPSHOTSHORTCUTS
 ;
 ;   stable (a new product - its own install dir, registry keys and shortcuts):
-;     makensis /DAPPNAME="JIPipe Stable Launcher" /DEXENAME=jipipe-launcher-stable-win64.exe
+;     makensis /DAPPNAME="JIPipe" /DEXENAME=jipipe-launcher-stable-win64.exe
 ;              /DINSTALLDIRNAME=JIPipeLauncherStable /DREGROOTNAME=JIPipeLauncherStable
 ;              /DUNINSTALLID=JIPipeLauncherStable /DPRODUCTSHORTCUT="JIPipe"
-;              /DIMAGEJSHORTCUT="ImageJ (JIPipe)" /DOUTFILEBASE=jipipe-launcher-stable-win64-installer
-;              /DAPPDESCRIPTION="Launcher for stable JIPipe releases"
+;              /DIMAGEJSHORTCUT="ImageJ (JIPipe)" /DOUTFILEBASE=jipipe-stable-win64-installer
+;              /DAPPDESCRIPTION="Stable releases of JIPipe"
+;              /DREMOVELEGACYSTABLESHORTCUTS
+;
+; Rename release (#12): APPNAME, APPDESCRIPTION and OUTFILEBASE carry the
+; product names. The EXENAME and INSTALLDIRNAME/REGROOTNAME/UNINSTALLID
+; values stay: they are the installed exe and the install layout, not
+; published asset names.
 ;
 ; The defaults below reproduce the historical installer exactly.
 !ifndef APPNAME
@@ -143,11 +150,20 @@ SectionEnd
 
 Section "Start Menu shortcuts" SecStartMenu
     ; The volvox installer replaces the snapshot-era shortcuts of the
-    ; launcher it succeeds.
+    ; launcher it succeeds. Rename release (#12): each installer also
+    ; drops the uninstall shortcut created under its pre-rename APPNAME
+    ; ("Uninstall JIPipe [Stable|Volvox] Launcher.lnk"), which an upgrade
+    ; over an older install leaves stale next to the new "Uninstall
+    ; ${APPNAME}.lnk". The uninstall shortcuts live only in the Start
+    ; menu (the desktop section creates no uninstall shortcut).
     !ifdef REMOVELEGACYSNAPSHOTSHORTCUTS
         Delete "$SMPROGRAMS\JIPipe\JIPipe Snapshot.lnk"
         Delete "$SMPROGRAMS\JIPipe\ImageJ (JIPipe Snapshot).lnk"
         Delete "$SMPROGRAMS\JIPipe\Uninstall JIPipe Launcher.lnk"
+        Delete "$SMPROGRAMS\JIPipe\Uninstall JIPipe Volvox Launcher.lnk"
+    !endif
+    !ifdef REMOVELEGACYSTABLESHORTCUTS
+        Delete "$SMPROGRAMS\JIPipe\Uninstall JIPipe Stable Launcher.lnk"
     !endif
     CreateDirectory "$SMPROGRAMS\JIPipe"
     CreateShortCut "$SMPROGRAMS\JIPipe\${PRODUCTSHORTCUT}.lnk" "$INSTDIR\${EXENAME}" "--mode jipipe" "$INSTDIR\icons\${ICONFILE}" 0
@@ -170,7 +186,9 @@ SectionEnd
 ; Removes ONLY this product's files, shortcuts and registry keys - the two
 ; products must not touch each other (work item #5, side-by-side install).
 ; The volvox uninstaller additionally removes the snapshot-era shortcuts of
-; the launcher it succeeds (they point at the same legacy install).
+; the launcher it succeeds (they point at the same legacy install); both
+; uninstallers also remove the uninstall shortcut of their pre-rename
+; APPNAME (rename release #12).
 Section "Uninstall"
     Delete "$INSTDIR\uninstall.exe"
     Delete "$INSTDIR\icons\${ICONFILE}"
@@ -189,8 +207,12 @@ Section "Uninstall"
         Delete "$SMPROGRAMS\JIPipe\JIPipe Snapshot.lnk"
         Delete "$SMPROGRAMS\JIPipe\ImageJ (JIPipe Snapshot).lnk"
         Delete "$SMPROGRAMS\JIPipe\Uninstall JIPipe Launcher.lnk"
+        Delete "$SMPROGRAMS\JIPipe\Uninstall JIPipe Volvox Launcher.lnk"
         Delete "$DESKTOP\JIPipe Snapshot.lnk"
         Delete "$DESKTOP\ImageJ (JIPipe Snapshot).lnk"
+    !endif
+    !ifdef REMOVELEGACYSTABLESHORTCUTS
+        Delete "$SMPROGRAMS\JIPipe\Uninstall JIPipe Stable Launcher.lnk"
     !endif
 
     DeleteRegKey HKCU "Software\HKIJena\${REGROOTNAME}"

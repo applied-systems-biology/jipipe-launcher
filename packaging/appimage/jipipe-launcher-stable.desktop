@@ -1,8 +1,8 @@
 [Desktop Entry]
-Name=JIPipe Stable Launcher
+Name=JIPipe
 Exec=jipipe-launcher-stable
 Icon=jipipe-launcher-stable
 Type=Application
 Categories=Science;
-Comment=Launcher for stable JIPipe releases
+Comment=Stable releases of JIPipe
 Terminal=false

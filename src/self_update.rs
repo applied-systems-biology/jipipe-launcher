@@ -142,7 +142,7 @@ fn artifact_name(form: InstallForm) -> &'static str {
 /// * `LinuxAppImage` → the `$APPIMAGE` path (never `current_exe`, which points
 ///   into the read-only squashfs mount).
 /// * `MacosBundle` → the running executable's bundle root, three parents up
-///   (`…/JIPipe Launcher.app/Contents/MacOS/jipipe-launcher`).
+///   (`…/JIPipe Volvox.app/Contents/MacOS/jipipe-launcher`).
 ///
 /// `None` means the target cannot be resolved (missing `$APPIMAGE`, or too few
 /// parents for a bundle) — callers must skip.
@@ -155,7 +155,7 @@ pub fn resolve_target(
         InstallForm::Windows | InstallForm::LinuxBinary => Some(current_exe.to_path_buf()),
         InstallForm::LinuxAppImage => appimage.map(|p| p.to_path_buf()),
         InstallForm::MacosBundle => {
-            // …/JIPipe Launcher.app/Contents/MacOS/jipipe-launcher → bundle root
+            // …/JIPipe Volvox.app/Contents/MacOS/jipipe-launcher → bundle root
             // is three parents up.
             let contents = current_exe.parent()?;
             let bundle = contents.parent()?.parent()?;
@@ -250,7 +250,7 @@ pub fn select_plan(
 /// Tasks 5/7.
 ///
 /// `staged_path` is the item the apply step swaps into place: the executable
-/// / binary / AppImage file, or — for macOS — the new `JIPipe Launcher.app`
+/// / binary / AppImage file, or — for macOS — the new `JIPipe Volvox.app`
 /// bundle directory itself. `sha256` is the verified lowercase hex digest
 /// of the **downloaded artifact file** (the zip/AppImage/tar.gz), not of the
 /// extracted content.
@@ -2781,11 +2781,14 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn staged_source_macos_uses_the_found_bundle_regardless_of_name() {
-        // Rename bridge: the archive carries `JIPipe.app` while the
-        // compile-time constant (bridge era) still names the old product.
+        // Rename bridge: the archive carries a bundle whose name differs
+        // from the compile-time constant (`Renamed.app` is never a channel
+        // constant: in the bridge era the constant was the legacy name, and
+        // since the rename release (#12) it is `JIPipe.app` /
+        // `JIPipe Volvox.app`).
         let dir = scratch("staged-source-found");
         let staging = dir.join("staging");
-        let bundle = staging.join("extract").join("JIPipe.app");
+        let bundle = staging.join("extract").join("Renamed.app");
         fs::create_dir_all(&bundle).unwrap();
 
         assert_ne!(
@@ -2823,12 +2826,13 @@ mod tests {
     #[test]
     fn resolve_staged_macos_bundle_uses_the_found_bundle() {
         // Parent side of the rename bridge: the archive's only .app
-        // directory wins, whatever its name — a zip carrying the renamed
-        // `JIPipe.app` must stage as the update item instead of being
-        // rejected as "Staged bundle ... is missing after extraction".
+        // directory wins, whatever its name: a zip whose bundle name
+        // differs from the constant must stage as the update item instead
+        // of being rejected as "Staged bundle ... is missing after
+        // extraction".
         let dir = scratch("resolve-staged-found");
         let extract = dir.join("extract");
-        let bundle = extract.join("JIPipe.app");
+        let bundle = extract.join("Renamed.app");
         fs::create_dir_all(&bundle).unwrap();
 
         assert_ne!(

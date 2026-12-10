@@ -18,10 +18,15 @@ pub const PRODUCT_NAME: &str = "JIPipe Volvox";
 pub const PRODUCT_NAME: &str = "JIPipe";
 
 /// The native window title (and eframe app id).
+///
+/// Display-only: the eframe app id is an in-process key, and no on-disk or
+/// OS-persisted state (settings, paths, window-id files) derives from it.
+/// Rename release (#12): it carries the product name without the retired
+/// word "Launcher".
 #[cfg(feature = "volvox")]
-pub const WINDOW_TITLE: &str = "JIPipe Volvox Launcher";
+pub const WINDOW_TITLE: &str = "JIPipe Volvox";
 #[cfg(not(feature = "volvox"))]
-pub const WINDOW_TITLE: &str = "JIPipe Launcher";
+pub const WINDOW_TITLE: &str = "JIPipe";
 
 /// The launcher's data directory under `dirs::data_dir()`.
 ///
@@ -83,11 +88,23 @@ pub const APPIMAGE_NAME: &str = "jipipe-launcher-linux-x64.AppImage";
 #[cfg(not(feature = "volvox"))]
 pub const APPIMAGE_NAME: &str = "jipipe-launcher-stable-linux-x64.AppImage";
 
-/// The macOS app bundle directory name inside this channel's zip archive.
+/// The macOS app bundle directory name inside this channel's zip archive
+/// (packaging must produce it), and the fallback the macOS updater
+/// resolves when the extract dir does not contain exactly one `*.app`
+/// directory (zero or several: a genuinely broken archive still errors at
+/// apply time with the existing message).
+///
+/// Rename release (#12): the updater is name-agnostic since the bridge:
+/// it finds the staged bundle by glob (the single `*.app` directory in
+/// the extract dir) and installs it under that bundle's own name, so the
+/// archive's bundle name may differ from this constant. The constant is
+/// no longer a name the updater applies by exact match; it remains the
+/// zip-internal bundle name and that fallback. Since #12 it carries the
+/// product name instead of the retired "Launcher" word.
 #[cfg(feature = "volvox")]
-pub const MACOS_BUNDLE_NAME: &str = "JIPipe Launcher.app";
+pub const MACOS_BUNDLE_NAME: &str = "JIPipe Volvox.app";
 #[cfg(not(feature = "volvox"))]
-pub const MACOS_BUNDLE_NAME: &str = "JIPipe Stable Launcher.app";
+pub const MACOS_BUNDLE_NAME: &str = "JIPipe.app";
 
 /// The macOS executable name inside the bundle.
 #[cfg(feature = "volvox")]
@@ -117,8 +134,13 @@ mod stable_channel_tests {
         assert_eq!(WIN_EXE_NAME, "jipipe-launcher-stable-win64.exe");
         assert_eq!(LINUX_EXE_NAME, "jipipe-launcher-stable-linux-x64");
         assert_eq!(APPIMAGE_NAME, "jipipe-launcher-stable-linux-x64.AppImage");
-        assert_eq!(MACOS_BUNDLE_NAME, "JIPipe Stable Launcher.app");
+        assert_eq!(MACOS_BUNDLE_NAME, "JIPipe.app");
         assert_eq!(MACOS_EXE_NAME, "jipipe-launcher-stable");
+        // #12 rename release: neither the window title nor the bundle name
+        // may carry the retired word "Launcher"
+        assert_eq!(WINDOW_TITLE, "JIPipe");
+        assert!(!WINDOW_TITLE.contains("Launcher"));
+        assert!(!MACOS_BUNDLE_NAME.contains("Launcher"));
     }
 }
 
@@ -142,7 +164,14 @@ mod volvox_channel_tests {
         assert_eq!(WIN_EXE_NAME, "jipipe-launcher-win64.exe");
         assert_eq!(LINUX_EXE_NAME, "jipipe-launcher-linux-x64");
         assert_eq!(APPIMAGE_NAME, "jipipe-launcher-linux-x64.AppImage");
-        assert_eq!(MACOS_BUNDLE_NAME, "JIPipe Launcher.app");
+        // the bundle name is NOT legacy anymore (#12 rename release): the
+        // name-agnostic updater applies whatever bundle the archive carries
+        assert_eq!(MACOS_BUNDLE_NAME, "JIPipe Volvox.app");
         assert_eq!(MACOS_EXE_NAME, "jipipe-launcher");
+        // #12 rename release: neither the window title nor the bundle name
+        // may carry the retired word "Launcher"
+        assert_eq!(WINDOW_TITLE, "JIPipe Volvox");
+        assert!(!WINDOW_TITLE.contains("Launcher"));
+        assert!(!MACOS_BUNDLE_NAME.contains("Launcher"));
     }
 }
