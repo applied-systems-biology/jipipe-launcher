@@ -51,20 +51,24 @@ chmod +x "$BUNDLE_DIR/Contents/MacOS/${EXE}"
 # The bundle icon (Finder/Dock): the channel product's mark.
 cp "packaging/macos/${ICON}" "$BUNDLE_DIR/Contents/Resources/${ICON}"
 
-# Create mode helper scripts
-cat > "$BUNDLE_DIR/Contents/MacOS/${PRODUCT_LABEL}" << EOF
+# Mode helper scripts. They live in Resources (not MacOS): every file in
+# MacOS is sealed by codesign as nested code with a cdhash requirement, and
+# script signatures ride in the resource fork, which zip-based distribution
+# does not reliably preserve. As plain resources their content hash survives
+# any extractor (jipipe work item #1480).
+cat > "$BUNDLE_DIR/Contents/Resources/${PRODUCT_LABEL}" << EOF
 #!/bin/bash
 DIR="\$(dirname "\$0")"
-exec "\$DIR/${EXE}" --mode jipipe "\$@"
+exec "\$DIR/../MacOS/${EXE}" --mode jipipe "\$@"
 EOF
-chmod +x "$BUNDLE_DIR/Contents/MacOS/${PRODUCT_LABEL}"
+chmod +x "$BUNDLE_DIR/Contents/Resources/${PRODUCT_LABEL}"
 
-cat > "$BUNDLE_DIR/Contents/MacOS/ImageJ (${PRODUCT_LABEL})" << EOF
+cat > "$BUNDLE_DIR/Contents/Resources/ImageJ (${PRODUCT_LABEL})" << EOF
 #!/bin/bash
 DIR="\$(dirname "\$0")"
-exec "\$DIR/${EXE}" --mode imagej "\$@"
+exec "\$DIR/../MacOS/${EXE}" --mode imagej "\$@"
 EOF
-chmod +x "$BUNDLE_DIR/Contents/MacOS/ImageJ (${PRODUCT_LABEL})"
+chmod +x "$BUNDLE_DIR/Contents/Resources/ImageJ (${PRODUCT_LABEL})"
 
 cat > "$BUNDLE_DIR/Contents/Info.plist" << PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -88,6 +92,17 @@ cat > "$BUNDLE_DIR/Contents/Info.plist" << PLIST
 </dict>
 </plist>
 PLIST
+
+# Ad-hoc sign the assembled bundle (jipipe work item #1480).
+#
+# The cargo-built executable inside carries the linker's ad-hoc signature,
+# but that signature does not cover the bundle around it: the Info.plist
+# stays unbound and no resource seal exists, so Gatekeeper reports the
+# quarantined download as damaged ("corrupt and can't be opened") instead of
+# showing the usual unidentified-developer prompt. Signing the bundle makes
+# the seal valid; the verification below fails the build otherwise.
+codesign --force --sign - "$BUNDLE_DIR"
+codesign --verify "$BUNDLE_DIR"
 
 zip -r "$OUT" "$BUNDLE_DIR"
 rm -rf "$BUNDLE_DIR"
