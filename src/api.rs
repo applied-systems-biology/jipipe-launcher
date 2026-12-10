@@ -90,18 +90,54 @@ pub fn normalize(data: ReleaseData) -> SnapshotInfo {
     }
 }
 
-/// The full URL of this channel's CMS "latest release" endpoint:
-/// the configured base URL plus the channel's API path.
-pub fn latest_endpoint_url(api_base_url: &str) -> String {
+/// The full URL of this channel's CMS "latest release" endpoint: the
+/// configured base URL plus the channel's API path, with the running
+/// launcher's version attached as the `launcherVersion` query parameter
+/// (work item #18, the version-aware update feed: the CMS serves the
+/// newest release the requesting client can apply). The parameter is
+/// always sent; there is no unidentified launcher poll.
+pub fn latest_endpoint_url(api_base_url: &str, launcher_version: &str) -> String {
     format!(
-        "{}{}",
+        "{}{}?launcherVersion={}",
         api_base_url.trim_end_matches('/'),
-        channel::CMS_LATEST_PATH
+        channel::CMS_LATEST_PATH,
+        percent_encode_query_value(launcher_version)
     )
 }
 
-pub fn fetch_latest_snapshot(api_base_url: &str) -> Result<SnapshotInfo, String> {
-    let url = latest_endpoint_url(api_base_url);
+/// Percent-encodes `value` as a single URL query parameter value: the
+/// RFC 3986 unreserved characters pass through, every other byte is
+/// `%XX`-escaped (byte-wise, so multi-byte UTF-8 stays correct). The
+/// published version (`X.Y.IID`) is already safe, but the value is
+/// encoded defensively so an unexpected format cannot corrupt the URL.
+fn percent_encode_query_value(value: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(byte as char);
+            }
+            // `fmt::Write` into a `String` never fails; the `let _` only
+            // silences the must_use (and avoids a `format!` allocation
+            // per escaped byte).
+            _ => {
+                let _ = write!(&mut encoded, "%{byte:02X}");
+            }
+        }
+    }
+    encoded
+}
+
+/// Polls the channel's latest-release endpoint, identifying the running
+/// launcher as `launcher_version` (work item #18). The caller passes
+/// [`crate::self_update::CURRENT_VERSION`].
+pub fn fetch_latest_snapshot(
+    api_base_url: &str,
+    launcher_version: &str,
+) -> Result<SnapshotInfo, String> {
+    let url = latest_endpoint_url(api_base_url, launcher_version);
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -244,20 +280,58 @@ mod tests {
 
     #[test]
     fn latest_endpoint_url_builds_the_channel_path() {
-        let url = latest_endpoint_url("https://jipipe.hki-jena.de");
+        let url = latest_endpoint_url("https://jipipe.hki-jena.de", "2.3.79");
         assert!(url.starts_with("https://jipipe.hki-jena.de"));
-        assert!(url.ends_with(channel::CMS_LATEST_PATH));
+        assert!(url.contains(channel::CMS_LATEST_PATH));
+        // Work item #18: the poll identifies the running launcher via the
+        // `launcherVersion` query parameter; base and path are unchanged.
+        assert!(url.ends_with("?launcherVersion=2.3.79"));
         #[cfg(feature = "volvox")]
-        assert!(url.ends_with("/api/channels/volvox/latest"));
+        assert!(url.contains("/api/channels/volvox/latest"));
         #[cfg(not(feature = "volvox"))]
-        assert!(url.ends_with("/api/channels/stable/latest"));
+        assert!(url.contains("/api/channels/stable/latest"));
     }
 
     #[test]
     fn latest_endpoint_url_trims_the_trailing_slash() {
-        let url = latest_endpoint_url("https://jipipe.hki-jena.de/");
+        let url = latest_endpoint_url("https://jipipe.hki-jena.de/", "2.3.79");
         assert!(!url.contains("//api"));
-        assert!(url.ends_with(channel::CMS_LATEST_PATH));
+        assert!(url.ends_with("?launcherVersion=2.3.79"));
+    }
+
+    #[test]
+    fn latest_endpoint_url_encodes_the_version_value() {
+        // The published version is X.Y.IID (already URL-safe), but the
+        // value is percent-encoded defensively; base and path stay put.
+        let url = latest_endpoint_url("https://jipipe.hki-jena.de", "2 3+79");
+        assert!(url.starts_with("https://jipipe.hki-jena.de"));
+        assert!(url.contains(channel::CMS_LATEST_PATH));
+        assert!(url.ends_with("?launcherVersion=2%203%2B79"));
+    }
+
+    #[test]
+    fn percent_encode_query_value_keeps_unreserved_characters() {
+        assert_eq!(percent_encode_query_value("2.3.79"), "2.3.79");
+        assert_eq!(percent_encode_query_value("Aa0-._~"), "Aa0-._~");
+    }
+
+    #[test]
+    fn percent_encode_query_value_escapes_everything_else() {
+        assert_eq!(percent_encode_query_value("a&b=c"), "a%26b%3Dc");
+        assert_eq!(percent_encode_query_value("2 3"), "2%203");
+        assert_eq!(percent_encode_query_value("100%"), "100%25");
+        // Multi-byte UTF-8 is escaped byte-wise.
+        assert_eq!(percent_encode_query_value("ä"), "%C3%A4");
+    }
+
+    #[test]
+    fn the_running_build_version_survives_the_encoder_unchanged() {
+        // The version spawn_worker sends (`self_update::CURRENT_VERSION`,
+        // X.Y.IID or the manifest fallback) must be URL-safe as-is, so the
+        // poll URL stays clean in practice.
+        let current = crate::self_update::CURRENT_VERSION;
+        assert_eq!(percent_encode_query_value(current), current);
+        assert!(!current.is_empty());
     }
 
     #[test]
