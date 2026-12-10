@@ -81,7 +81,7 @@ mod tests {
         let path_str = path.to_string_lossy();
         // On Linux this should contain "fiji-linux-x64"
         // On Windows "ImageJ-win64.exe"
-        // On macOS "ImageJ-macosx"
+        // On macOS "Contents/Resources/Fiji/Fiji.app/Contents/MacOS/fiji-macos-arm64"
         assert!(path_str.contains("fiji") || path_str.contains("ImageJ"));
     }
 
