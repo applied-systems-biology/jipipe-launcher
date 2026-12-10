@@ -37,7 +37,7 @@ pub const DATA_DIR_NAME: &str = "JIPipeLauncherStable";
 
 /// The managed JIPipe install directory under `<data dir>/instances/`.
 #[cfg(feature = "volvox")]
-pub const INSTANCE_DIR_NAME: &str = "snapshot";
+pub const INSTANCE_DIR_NAME: &str = "volvox";
 #[cfg(not(feature = "volvox"))]
 pub const INSTANCE_DIR_NAME: &str = "stable";
 
@@ -106,9 +106,13 @@ mod stable_channel_tests {
         assert_eq!(CMS_LATEST_PATH, "/api/channels/stable/latest");
         assert_eq!(DISPLAY_MODE_ARG, "--display-mode=stable");
         assert!(!IS_VOLVOX);
-        // separation from the legacy volvox namespace (Review Focus 2)
+        // separation from the legacy volvox namespace (Review Focus 2): the
+        // stable data dir is its own, and the stable instance dir is neither
+        // the retired "snapshot" name nor the volvox "volvox" name (the
+        // volvox product renamed its instance dir in #14)
         assert_ne!(DATA_DIR_NAME, "JIPipeLauncher");
         assert_ne!(INSTANCE_DIR_NAME, "snapshot");
+        assert_ne!(INSTANCE_DIR_NAME, "volvox");
         // the artifact member names the stable updater consumes
         assert_eq!(WIN_EXE_NAME, "jipipe-launcher-stable-win64.exe");
         assert_eq!(LINUX_EXE_NAME, "jipipe-launcher-stable-linux-x64");
@@ -125,7 +129,10 @@ mod volvox_channel_tests {
     fn volvox_channel_inherits_the_legacy_namespace() {
         assert_eq!(PRODUCT_NAME, "JIPipe Volvox");
         assert_eq!(DATA_DIR_NAME, "JIPipeLauncher"); // legacy dir (Review Focus 1)
-        assert_eq!(INSTANCE_DIR_NAME, "snapshot"); // legacy instance dir
+        // #14: the managed JIPipe now lives in its own "volvox" directory;
+        // the legacy "snapshot" dir is migrated on startup (see
+        // instance::migrate_legacy_instance_dir)
+        assert_eq!(INSTANCE_DIR_NAME, "volvox");
         assert_eq!(CMS_LATEST_PATH, "/api/channels/volvox/latest");
         assert_eq!(DISPLAY_MODE_ARG, "--display-mode=volvox");
         assert!(IS_VOLVOX);

@@ -8,11 +8,15 @@ workflow:
     # MR pipelines (version_reconcile runs on them).
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     # The GitLab tag that publish_github_stable creates via the REST API
-    # spawns its own tag pipeline (GitLab creates pipelines for newly
-    # created tags), which would rebuild and re-upload identical
-    # artifacts. Skip API-created tag pipelines; manual/legacy tag
-    # pushes (pipeline source "push") keep working.
-    - if: '$CI_PIPELINE_SOURCE == "api" && $CI_COMMIT_TAG'
+    # spawns its own tag pipeline, which would rebuild and re-upload
+    # identical artifacts (observed as pipeline #60 for tag 2.3.59). The
+    # API-created tag's pipeline carries source "push" - NOT "api" - so
+    # the source cannot discriminate it from a manual tag push. The
+    # reliable discriminator is the name: every CI-created tag is numeric
+    # semver X.Y.IID, and the manual tag-push release flow is retired
+    # (README), so skip pipelines for numeric tags entirely. Non-numeric
+    # tags (should one ever be pushed by hand) still pipeline.
+    - if: '$CI_COMMIT_TAG =~ /^[0-9]+\.[0-9]+\.[0-9]+$/'
       when: never
     - if: '$CI_COMMIT_TAG'
     - if: '$CI_COMMIT_BRANCH'
@@ -231,6 +235,44 @@ package:macos:
     expire_in: 1 week
   only: [tags, master, stable]
 
+# Diagnostic for the asb-git package-upload 302 flake (pipelines #54, #59):
+# N GET requests against the real package-registry endpoint, one FRESH
+# curl process each (connection reuse is part of the flake), logging the
+# HTTP status and the Server header. A GET to a non-existent file
+# creates nothing, so the probe has no side effects: HTTP 404 = the
+# token authenticates and the node is healthy; HTTP 302 = the node
+# rejected the auth (the flake). If the 302s cluster on one server
+# signature, a specific backend node is rejecting token auth; if they
+# scatter, the fault is load-balancer-level.
+publish_302_probe:
+  stage: publish
+  resource_group: jipipe-launcher-package-registry
+  script:
+    - |
+      if [ -z "$PACKAGE_UPLOAD_TOKEN" ]; then
+        echo "PACKAGE_UPLOAD_TOKEN is not set."
+        exit 1
+      fi
+    - |
+      N="${PROBE_ATTEMPTS:-40}"
+      BASE="$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/jipipe-launcher/$CI_PIPELINE_IID"
+      hdr="$(mktemp)"
+      echo "Probing $N authenticated GETs against $BASE (404 = healthy, 302 = auth rejected)"
+      for i in $(seq 1 "$N"); do
+        code="$(curl --silent \
+          --header "PRIVATE-TOKEN: $PACKAGE_UPLOAD_TOKEN" \
+          -D "$hdr" -o /dev/null --write-out '%{http_code}' \
+          "$BASE/302probe-does-not-exist" 2>/dev/null)"
+        srv="$(grep -i '^server:' "$hdr" | tail -n 1 | tr -d '\r')"
+        echo "attempt $i: HTTP $code | ${srv:-no-server-header} | runner=$(hostname)"
+        sleep 2
+      done
+      rm -f "$hdr"
+      echo "probe done: count the 302s and their server signatures above"
+  rules:
+    - if: $CI_COMMIT_BRANCH == "master"
+  needs: []
+
 publish:linux:
   stage: publish
   # Serialize the GitLab package-registry uploads: concurrent uploads of
@@ -278,29 +320,34 @@ publish:linux:
         fi
       }
       upload_checked() {
-        local src="$1" dest="$2" code exit_code body
-        body="$(mktemp "${TMPDIR:-/tmp}/launcher-publish-body-XXXXXX")"
-        code=$(curl --silent --show-error \
-                 --header "PRIVATE-TOKEN: $PACKAGE_UPLOAD_TOKEN" \
-                 --upload-file "$src" \
-                 --retry 3 --retry-delay 5 --retry-all-errors \
-                 --output "$body" --write-out '%{http_code}' \
-                 "$base/$dest")
-        exit_code=$?
-        if [ "$exit_code" -ne 0 ]; then
-          echo "Upload failed: $src (curl exit $exit_code)"
-          cat "$body" 2> /dev/null || true
+        # The asb-git package uploads intermittently answer HTTP 302
+        # (sign-in redirect) for individual files while the same token
+        # succeeds for other files seconds before or after (pipelines
+        # #49, #54, #59). The flake is per-connection: curl's --retry
+        # reuses the connection and never recovered from it, so retry
+        # with a FRESH curl process instead - up to 5 attempts, 5 s
+        # apart. Anything other than 201 after the last attempt fails
+        # the job loudly (work item #10: never follow the redirect).
+        local src="$1" dest="$2" code exit_code body attempt
+        for attempt in 1 2 3 4 5; do
+          body="$(mktemp "${TMPDIR:-/tmp}/launcher-publish-body-XXXXXX")"
+          code=$(curl --silent --show-error \
+                   --header "PRIVATE-TOKEN: $PACKAGE_UPLOAD_TOKEN" \
+                   --upload-file "$src" \
+                   --output "$body" --write-out '%{http_code}' \
+                   "$base/$dest")
+          exit_code=$?
+          if [ "$exit_code" -eq 0 ] && [ "$code" = "201" ]; then
+            rm -f "$body"
+            return 0
+          fi
+          echo "Upload attempt $attempt for $dest failed (curl exit $exit_code, HTTP $code)"
+          head -c 300 "$body" 2> /dev/null || true
           rm -f "$body"
-          exit 1
-        fi
-        if [ "$code" != "201" ]; then
-          echo "Upload failed: $src (HTTP $code)"
-          cat "$body" 2> /dev/null || true
-          rm -f "$body"
-          exit 1
-        fi
-        rm -f "$body"
-        return 0
+          sleep 5
+        done
+        echo "Upload failed after 5 attempts: $src"
+        return 1
       }
       verify_uploaded() {
         local src="$1" dest="$2" code verify_out local_sum remote_sum
@@ -387,11 +434,19 @@ publish:windows:
       $base = "$env:CI_API_V4_URL/projects/$env:CI_PROJECT_ID/packages/generic/$env:PACKAGE_NAME/$version"
       function Show-Body($file) { if (Test-Path "$file") { Get-Content "$file" }; Remove-Item "$file" -ErrorAction SilentlyContinue }
       function Upload-Checked($src, $dest) {
-        $body = New-TemporaryFile
-        $code = curl.exe -s -S --header "PRIVATE-TOKEN: $env:PACKAGE_UPLOAD_TOKEN" --upload-file "$src" --retry 3 --retry-delay 5 --retry-all-errors -o "$body" -w '%{http_code}' "$base/$dest"
-        if ($LASTEXITCODE -ne 0) { Write-Host "Upload failed: $src (curl exit $LASTEXITCODE)"; Show-Body "$body"; exit 1 }
-        if ("$code" -ne "201") { Write-Host "Upload failed: $src (HTTP $code)"; Show-Body "$body"; exit 1 }
-        Remove-Item "$body" -ErrorAction SilentlyContinue
+        # Same rationale as the bash upload_checked: the asb-git 302 flake
+        # is per-connection, so retry with a FRESH curl.exe process (curl's
+        # --retry reuses the connection and never recovered from it).
+        for ($attempt = 1; $attempt -le 5; $attempt++) {
+          $body = New-TemporaryFile
+          $code = curl.exe -s -S --header "PRIVATE-TOKEN: $env:PACKAGE_UPLOAD_TOKEN" --upload-file "$src" -o "$body" -w '%{http_code}' "$base/$dest"
+          if ($LASTEXITCODE -eq 0 -and "$code" -eq "201") { Remove-Item "$body" -ErrorAction SilentlyContinue; return }
+          Write-Host "Upload attempt $attempt for $dest failed (curl exit $LASTEXITCODE, HTTP $code)"
+          Show-Body "$body"
+          Start-Sleep -Seconds 5
+        }
+        Write-Host "Upload failed after 5 attempts: $src"
+        exit 1
       }
       function Verify-Uploaded($src, $dest) {
         $tmp = New-TemporaryFile
@@ -470,29 +525,34 @@ publish:macos:
         fi
       }
       upload_checked() {
-        local src="$1" dest="$2" code exit_code body
-        body="$(mktemp "${TMPDIR:-/tmp}/launcher-publish-body-XXXXXX")"
-        code=$(curl --silent --show-error \
-                 --header "PRIVATE-TOKEN: $PACKAGE_UPLOAD_TOKEN" \
-                 --upload-file "$src" \
-                 --retry 3 --retry-delay 5 --retry-all-errors \
-                 --output "$body" --write-out '%{http_code}' \
-                 "$base/$dest")
-        exit_code=$?
-        if [ "$exit_code" -ne 0 ]; then
-          echo "Upload failed: $src (curl exit $exit_code)"
-          cat "$body" 2> /dev/null || true
+        # The asb-git package uploads intermittently answer HTTP 302
+        # (sign-in redirect) for individual files while the same token
+        # succeeds for other files seconds before or after (pipelines
+        # #49, #54, #59). The flake is per-connection: curl's --retry
+        # reuses the connection and never recovered from it, so retry
+        # with a FRESH curl process instead - up to 5 attempts, 5 s
+        # apart. Anything other than 201 after the last attempt fails
+        # the job loudly (work item #10: never follow the redirect).
+        local src="$1" dest="$2" code exit_code body attempt
+        for attempt in 1 2 3 4 5; do
+          body="$(mktemp "${TMPDIR:-/tmp}/launcher-publish-body-XXXXXX")"
+          code=$(curl --silent --show-error \
+                   --header "PRIVATE-TOKEN: $PACKAGE_UPLOAD_TOKEN" \
+                   --upload-file "$src" \
+                   --output "$body" --write-out '%{http_code}' \
+                   "$base/$dest")
+          exit_code=$?
+          if [ "$exit_code" -eq 0 ] && [ "$code" = "201" ]; then
+            rm -f "$body"
+            return 0
+          fi
+          echo "Upload attempt $attempt for $dest failed (curl exit $exit_code, HTTP $code)"
+          head -c 300 "$body" 2> /dev/null || true
           rm -f "$body"
-          exit 1
-        fi
-        if [ "$code" != "201" ]; then
-          echo "Upload failed: $src (HTTP $code)"
-          cat "$body" 2> /dev/null || true
-          rm -f "$body"
-          exit 1
-        fi
-        rm -f "$body"
-        return 0
+          sleep 5
+        done
+        echo "Upload failed after 5 attempts: $src"
+        return 1
       }
       verify_uploaded() {
         local src="$1" dest="$2" code verify_out local_sum remote_sum

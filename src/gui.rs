@@ -1415,14 +1415,19 @@ fn spawn_worker(
 
                             // macOS: best-effort strip the quarantine flag
                             // from the staged bundle and its inner binary —
-                            // removes one Gatekeeper prompt per update.
+                            // removes one Gatekeeper prompt per update. The
+                            // inner binary is this channel's exe name (the
+                            // hardcoded `jipipe-launcher` was wrong for the
+                            // stable channel).
                             #[cfg(target_os = "macos")]
                             {
                                 if form == self_update::InstallForm::MacosBundle {
                                     let bundle = self_update::staged_source(form, &staging);
                                     let _ = xattr::remove(&bundle, "com.apple.quarantine");
                                     let _ = xattr::remove(
-                                        &bundle.join("Contents/MacOS/jipipe-launcher"),
+                                        &bundle
+                                            .join("Contents/MacOS")
+                                            .join(channel::MACOS_EXE_NAME),
                                         "com.apple.quarantine",
                                     );
                                 }
@@ -2184,6 +2189,9 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join(crate::platform::jaunch_executable_name(LaunchMode::Jipipe));
+        // The macOS executable name is a nested package path; create the
+        // intermediate directories the real install layout has.
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
 

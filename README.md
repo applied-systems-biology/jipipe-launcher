@@ -89,6 +89,14 @@ The launcher stores its configuration at (channel-scoped, work item #5):
 - **JIPipe (stable):** the same locations under
   `JIPipeLauncherStable`
 
+The managed JIPipe install itself lives next to the settings file, in the
+`instances` subdirectory (work item #14):
+
+- **JIPipe Volvox:** `instances/volvox` - a legacy `instances/snapshot`
+  directory from before the rename is migrated on launcher startup by
+  renaming it to `instances/volvox` (same volume, no copy)
+- **JIPipe (stable):** `instances/stable`
+
 ## CI/CD
 
 GitLab CI builds both channel products (work item #5) and publishes them to
