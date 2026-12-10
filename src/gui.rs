@@ -2884,7 +2884,7 @@ mod tests {
         // The muted note tells the user the JIPipe flow continues.
         assert!(
             text_section_color(&shapes, "Continuing with JIPipe").is_some(),
-            "the 'Continuing with JIPipe…' note must be present (texts: {:?})",
+            "the 'Continuing with' note must be present (texts: {:?})",
             all_text(&shapes)
         );
     }
