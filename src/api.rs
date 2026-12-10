@@ -111,13 +111,20 @@ pub fn latest_endpoint_url(api_base_url: &str, launcher_version: &str) -> String
 /// published version (`X.Y.IID`) is already safe, but the value is
 /// encoded defensively so an unexpected format cannot corrupt the URL.
 fn percent_encode_query_value(value: &str) -> String {
+    use std::fmt::Write as _;
+
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
                 encoded.push(byte as char);
             }
-            _ => encoded.push_str(&format!("%{byte:02X}")),
+            // `fmt::Write` into a `String` never fails; the `let _` only
+            // silences the must_use (and avoids a `format!` allocation
+            // per escaped byte).
+            _ => {
+                let _ = write!(&mut encoded, "%{byte:02X}");
+            }
         }
     }
     encoded

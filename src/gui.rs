@@ -1825,8 +1825,24 @@ mod tests {
         // version (never a placeholder or an empty string) so the CMS can
         // walk stale clients up the compatibility chain. `spawn_worker`
         // feeds exactly this value to `api::fetch_latest_snapshot`.
-        assert_eq!(poll_launcher_version(), self_update::CURRENT_VERSION);
-        assert!(!poll_launcher_version().is_empty());
+        let version = poll_launcher_version();
+        assert_eq!(version, self_update::CURRENT_VERSION);
+        assert!(!version.is_empty());
+        // Release builds publish `X.Y.IID`; without the build-time
+        // override the manifest version is the fallback. Either way the
+        // value must be a dotted numeric version the CMS can parse
+        // (unparseable versions are treated as absent there, which would
+        // silently un-identify the poll).
+        let manifest = env!("CARGO_PKG_VERSION");
+        assert!(
+            version.matches('.').count() >= 2 || version == manifest,
+            "poll version {version:?} is neither the manifest version \
+             {manifest:?} nor a dotted X.Y(.Z) version"
+        );
+        assert!(
+            version.split('.').all(|part| part.parse::<u32>().is_ok()),
+            "poll version {version:?} has a non-numeric component"
+        );
     }
 
     #[test]
