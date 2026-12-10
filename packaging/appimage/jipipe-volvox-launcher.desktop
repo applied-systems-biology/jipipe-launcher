@@ -1,8 +1,8 @@
 [Desktop Entry]
-Name=JIPipe Volvox Launcher
+Name=JIPipe Volvox
 Exec=jipipe-volvox-launcher
 Icon=jipipe-volvox-launcher
 Type=Application
 Categories=Science;
-Comment=Launcher for JIPipe Volvox (rolling builds)
+Comment=Rolling releases of JIPipe (Volvox)
 Terminal=false

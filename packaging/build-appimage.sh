@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds one channel's AppImage (work item #5). Usage:
-#   ./build-appimage.sh stable   -> jipipe-launcher-stable-linux-x64.AppImage
-#   ./build-appimage.sh volvox   -> jipipe-volvox-launcher-linux-x64.AppImage
+#   ./build-appimage.sh stable   -> jipipe-stable-linux-x64.AppImage
+#   ./build-appimage.sh volvox   -> jipipe-volvox-linux-x64.AppImage
 set -e
 
 CHANNEL="${1:?usage: build-appimage.sh <stable|volvox>}"
@@ -11,13 +11,13 @@ if [ "$CHANNEL" = "stable" ]; then
     BINARY="jipipe-launcher-stable-linux-x64"
     DESKTOP="jipipe-launcher-stable.desktop"
     ICON="jipipe-launcher-stable.png"
-    OUT="jipipe-launcher-stable-linux-x64.AppImage"
+    OUT="jipipe-stable-linux-x64.AppImage"
 elif [ "$CHANNEL" = "volvox" ]; then
     # The volvox (rolling) product.
     BINARY="jipipe-volvox-launcher-linux-x64"
     DESKTOP="jipipe-volvox-launcher.desktop"
     ICON="jipipe-volvox-launcher.png"
-    OUT="jipipe-volvox-launcher-linux-x64.AppImage"
+    OUT="jipipe-volvox-linux-x64.AppImage"
 else
     echo "Unknown channel: $CHANNEL (expected stable or volvox)" >&2
     exit 1
