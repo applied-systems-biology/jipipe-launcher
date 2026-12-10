@@ -36,6 +36,16 @@ fn main() {
 
     let mut config = config::Config::load();
 
+    // Work item #14: the volvox product renamed its managed JIPipe directory
+    // from the legacy "snapshot" to "volvox". Migrate an existing install
+    // once at startup, before anything reads the instance dir. A failure is
+    // logged but does not abort: the launcher then takes the normal "no
+    // instance installed" path, and the next install lands in the new dir.
+    #[cfg(feature = "volvox")]
+    if let Err(error) = instance::migrate_legacy_instance_dir(&instance::get_instance_dir()) {
+        eprintln!("Failed to migrate legacy JIPipe instance directory: {}", error);
+    }
+
     // Silent startup cleanup of an interrupted pending launcher update: if the
     // staged artifact is missing or corrupted, delete it. The flag is a
     // diagnostic/cleanup trigger, not a gate — cleanup failures are ignored,
