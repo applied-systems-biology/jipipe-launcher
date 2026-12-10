@@ -2189,6 +2189,9 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join(crate::platform::jaunch_executable_name(LaunchMode::Jipipe));
+        // The macOS executable name is a nested package path; create the
+        // intermediate directories the real install layout has.
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
 
