@@ -328,6 +328,11 @@ fn artifact_extension(artifact: &api::DownloadInfo) -> &'static str {
 /// directory (a plain `.app` file is not a bundle). `None` when zero or
 /// several bundles are found, or when `dir` cannot be read at all.
 ///
+/// Deliberate boundary: the `.app` suffix is matched case-sensitively and
+/// directory-ness follows symlinks — macOS bundle suffixes are
+/// case-sensitive by convention, and the product zips cannot contain
+/// symlinks at that level.
+///
 /// Rename bridge (#12): the staged macOS bundle is located by what the
 /// archive actually contains instead of by
 /// [`crate::channel::MACOS_BUNDLE_NAME`], so a launcher deployed before the
@@ -352,6 +357,20 @@ pub(crate) fn single_app_bundle(dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Resolves the staged macOS bundle directory inside `extract_dir`: the one
+/// `*.app` directory found there, whatever its name (rename bridge #12),
+/// falling back to the compile-time [`crate::channel::MACOS_BUNDLE_NAME`]
+/// when zero or several `*.app` entries exist — the old behavior, so a
+/// genuinely broken archive still fails with the existing error.
+///
+/// The single resolution of the staged bundle name, shared by both sides of
+/// the update bridge: the staging path ([`download_and_stage`], parent) and
+/// the discovery path ([`staged_source`], child) must agree on where the
+/// staged bundle sits, so both go through this one definition.
+fn resolve_staged_macos_bundle(extract_dir: &Path) -> PathBuf {
+    single_app_bundle(extract_dir).unwrap_or_else(|| extract_dir.join(channel::MACOS_BUNDLE_NAME))
+}
+
 /// The path under `staging` (the staging root) from which the child replaces
 /// `--target`: for `MacosBundle` the staged bundle **directory**, for every
 /// other form the staged file itself.
@@ -362,16 +381,14 @@ pub(crate) fn single_app_bundle(dir: &Path) -> Option<PathBuf> {
 ///
 /// For `MacosBundle` the staged bundle is the one `*.app` directory found in
 /// `extract` (rename bridge #12: the archive's bundle name may differ from
-/// [`crate::channel::MACOS_BUNDLE_NAME`]). When nothing unambiguous is found
-/// (unreadable extract dir, zero or several bundles) the constant-named path
-/// is returned — the old behavior — so a genuinely broken archive still fails
-/// at apply time with the existing error.
+/// [`crate::channel::MACOS_BUNDLE_NAME`]); the resolution itself is the
+/// shared helper [`resolve_staged_macos_bundle`]. When nothing unambiguous
+/// is found (unreadable extract dir, zero or several bundles) the
+/// constant-named path is returned — the old behavior — so a genuinely
+/// broken archive still fails at apply time with the existing error.
 pub fn staged_source(form: InstallForm, staging: &Path) -> PathBuf {
     match form {
-        InstallForm::MacosBundle => {
-            let extract = staging.join("extract");
-            single_app_bundle(&extract).unwrap_or_else(|| extract.join(channel::MACOS_BUNDLE_NAME))
-        }
+        InstallForm::MacosBundle => resolve_staged_macos_bundle(&staging.join("extract")),
         InstallForm::Windows => staging.join("extract").join(channel::WIN_EXE_NAME),
         InstallForm::LinuxBinary => staging.join("extract").join(channel::LINUX_EXE_NAME),
         InstallForm::LinuxAppImage => staging.join(channel::APPIMAGE_NAME),
@@ -502,17 +519,6 @@ fn flatten_if_single_subdir(dir: &Path) -> Result<(), String> {
     }
 
     Ok(())
-}
-
-/// Resolves the staged macOS bundle directory inside `extract_dir` the same
-/// way the child does in [`staged_source`]: the one `*.app` directory found
-/// there, whatever its name (rename bridge #12), falling back to the
-/// compile-time [`crate::channel::MACOS_BUNDLE_NAME`] when zero or several
-/// `*.app` entries exist — the old behavior, so a genuinely broken archive
-/// still fails the existence check in [`download_and_stage`] with the
-/// existing error.
-fn resolve_staged_macos_bundle(extract_dir: &Path) -> PathBuf {
-    single_app_bundle(extract_dir).unwrap_or_else(|| extract_dir.join(channel::MACOS_BUNDLE_NAME))
 }
 
 /// Downloads, verifies and stages the artifact of `plan` for the running
@@ -1185,8 +1191,17 @@ fn apply_macos_bundle(staged: &Path, target: &Path) -> Result<PathBuf, String> {
     // A missing target is only acceptable when a bundle is already in place
     // under the final name (e.g. a previous apply renamed it already and the
     // process died before cleanup); otherwise nothing was installed here and
-    // there is nothing to update.
+    // there is nothing to update. When a non-directory entry occupies the
+    // final name instead, say so — the update-failed screen should tell the
+    // user what to remove.
     if !target.exists() && !final_bundle.is_dir() {
+        if final_bundle.exists() {
+            return Err(format!(
+                "a non-directory entry occupies the final bundle path {:?}; \
+                 remove it and retry the update",
+                final_bundle
+            ));
+        }
         return Err(format!(
             "no installed bundle at {:?} (or under the staged name {:?})",
             target, final_bundle
@@ -2084,11 +2099,74 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn apply_macos_bundle_reports_a_stray_entry_at_the_final_path() {
+        // Target missing AND the final name taken by a regular FILE: the
+        // update cannot complete, and the error must name the final path so
+        // the update-failed screen tells the user what blocks it.
+        let dir = scratch("apply-macos-stray-final");
+        let target = dir.join("JIPipe Launcher.app");
+        let staged = fake_bundle(&dir.join("staging").join("extract"), "JIPipe.app");
+        let blocker = touch(&dir, "JIPipe.app");
+
+        let err = apply_macos_bundle(&staged, &target)
+            .expect_err("a stray file at the final path must fail the apply");
+
+        assert!(
+            err.contains(&blocker.display().to_string()),
+            "the error names the final path {:?}: {}",
+            blocker,
+            err
+        );
+        assert!(
+            err.contains("non-directory entry"),
+            "the error says a non-directory entry occupies the final path: {}",
+            err
+        );
+        assert!(blocker.is_file(), "the blocker is untouched");
+        assert!(staged.is_dir(), "the staged bundle is untouched");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apply_macos_bundle_succeeds_after_a_crash_between_the_renames() {
+        // Crash window: a previous apply moved the old bundle aside and the
+        // new one into place, then died before cleanup. The target is gone
+        // but the final bundle exists, so the apply succeeds without a swap
+        // and reports the final bundle.
+        let dir = scratch("apply-macos-crash-window");
+        let target = dir.join("JIPipe Launcher.app");
+        let final_bundle = fake_bundle(&dir, "JIPipe.app");
+        let staged = fake_bundle(&dir.join("staging").join("extract"), "JIPipe.app");
+
+        let applied = apply_macos_bundle(&staged, &target)
+            .expect("an already-applied final bundle must not fail the apply");
+
+        // Actual contract: the guard accepts the already-applied state and
+        // skips the swap, so the staged bundle is left in staging (the
+        // caller removes the whole staging root afterwards).
+        assert_eq!(applied, final_bundle, "the final bundle is reported");
+        assert!(
+            final_bundle
+                .join("Contents/MacOS")
+                .join(channel::MACOS_EXE_NAME)
+                .is_file(),
+            "the final bundle is intact"
+        );
+        assert!(!target.exists(), "the target bundle is still gone");
+        assert!(staged.is_dir(), "no swap happened: the staged bundle stays");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn perform_update_macos_relaunches_the_applied_bundle_inner_binary() {
         // Rename-on-apply end to end: the returned path is the inner binary
-        // of the bundle actually in place (the staged name), and it carries
-        // THIS channel's exe name (the stable channel's inner exe is
-        // `jipipe-launcher-stable`).
+        // of the bundle actually in place (the staged name); the exact-path
+        // assertion pins THIS channel's exe name (the stable channel's inner
+        // exe is `jipipe-launcher-stable`).
         let dir = scratch("perform-update-macos-rename");
         let target = fake_bundle(&dir, "JIPipe Launcher.app");
         let staging = dir.join(".jipipe-launcher-update-9.9.9-1");
@@ -2111,11 +2189,6 @@ mod tests {
                 .join("Contents/MacOS")
                 .join(channel::MACOS_EXE_NAME),
             "the relaunch target is the applied bundle's inner binary"
-        );
-        assert_eq!(
-            new_bin.file_name().and_then(|n| n.to_str()),
-            Some(channel::MACOS_EXE_NAME),
-            "the inner binary carries the channel's exe name"
         );
         assert!(new_bin.is_file(), "the relaunch target exists");
         assert!(!target.exists(), "the old-named bundle is gone");
