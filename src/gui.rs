@@ -107,18 +107,20 @@ impl MockupState {
         Self::UpdateAvailable,
     ];
 
-    fn label(self) -> &'static str {
+    /// The control-strip label. `&'static str` cannot interpolate the
+    /// channel product name, so it is carried as an owned `String`.
+    fn label(self) -> String {
         match self {
-            Self::Checking => "Checking",
-            Self::Downloading => "Downloading",
-            Self::Extracting => "Extracting",
-            Self::Launching => "Launching",
-            Self::Offline => "Offline",
-            Self::UpToDate => "Up-to-date",
-            Self::Error => "Error",
-            Self::UpdatingLauncher => "Updating launcher",
-            Self::UpdateFailed => "Update failed",
-            Self::UpdateAvailable => "Update available",
+            Self::Checking => "Checking".to_string(),
+            Self::Downloading => "Downloading".to_string(),
+            Self::Extracting => "Extracting".to_string(),
+            Self::Launching => "Launching".to_string(),
+            Self::Offline => "Offline".to_string(),
+            Self::UpToDate => "Up-to-date".to_string(),
+            Self::Error => "Error".to_string(),
+            Self::UpdatingLauncher => format!("Updating {}", channel::PRODUCT_NAME),
+            Self::UpdateFailed => "Update failed".to_string(),
+            Self::UpdateAvailable => "Update available".to_string(),
         }
     }
 
@@ -461,7 +463,7 @@ impl LauncherApp {
                 } => {
                     // Launcher self-update: like Downloading but fully
                     // automatic — no Cancel button (Global Constraint 1).
-                    ui.heading(format!("Updating launcher to {}…", version));
+                    ui.heading(format!("Updating {} to {}…", channel::PRODUCT_NAME, version));
                     ui.add_space(12.0);
                     if *total > 0 {
                         let frac = (*downloaded as f32 / *total as f32).clamp(0.0, 1.0);
@@ -556,7 +558,7 @@ impl LauncherApp {
                     // Transient: the JIPipe flow's next message replaces this
                     // screen, so there is no button to dismiss it.
                     ui.label(
-                        egui::RichText::new("Launcher update failed")
+                        egui::RichText::new(format!("{} update failed", channel::PRODUCT_NAME))
                             .color(palette.danger)
                             .strong(),
                     );
@@ -1310,9 +1312,10 @@ fn run_self_update_check_guarded(
         Err(_) => send_progress(
             tx,
             ctx,
-            ProgressMessage::UpdateFailed(
-                "Launcher update failed: internal error".to_string(),
-            ),
+            ProgressMessage::UpdateFailed(format!(
+                "{} update failed: internal error",
+                channel::PRODUCT_NAME
+            )),
         ),
     }
 }
@@ -1485,10 +1488,10 @@ fn spawn_worker(
                                                 status
                                             ));
                                             Some(format!(
-                                                "Launcher update exited before completing ({}). \
+                                                "{} update exited before completing ({}). \
                                                  JIPipe will start anyway; the update is \
                                                  retried on the next launch.",
-                                                status
+                                                channel::PRODUCT_NAME, status
                                             ))
                                         }
                                     }
@@ -1498,11 +1501,11 @@ fn spawn_worker(
                                         "parent: failed to spawn the --self-update child: {}",
                                         e
                                     ));
-                                    Some(format!("Failed to start launcher update: {}", e))
+                                    Some(format!("Failed to start {} update: {}", channel::PRODUCT_NAME, e))
                                 }
                             }
                         }
-                        Err(e) => Some(format!("Launcher update failed: {}", e)),
+                        Err(e) => Some(format!("{} update failed: {}", channel::PRODUCT_NAME, e)),
                     };
                     if let Some(err) = update_failed {
                         send_progress(tx, ctx, ProgressMessage::UpdateFailed(err));
@@ -2853,10 +2856,11 @@ mod tests {
             fills.contains(&theme::LIGHT.extreme_bg),
             "the progress bar track must use the JIPipe extreme bg color (painted fills: {fills:?})"
         );
-        // The heading names the launcher target version.
+        // The heading names the product and the launcher target version.
         assert!(
-            text_section_color(&shapes, "Updating launcher to").is_some(),
-            "the heading must read 'Updating launcher to …' (texts: {:?})",
+            text_section_color(&shapes, &format!("Updating {} to", channel::PRODUCT_NAME)).is_some(),
+            "the heading must read 'Updating {} to …' (texts: {:?})",
+            channel::PRODUCT_NAME,
             all_text(&shapes)
         );
     }
@@ -2868,10 +2872,11 @@ mod tests {
             egui::Theme::Light,
         );
         // The heading uses JIPipe's danger color, not egui's stock red.
+        let heading = format!("{} update failed", channel::PRODUCT_NAME);
         assert_eq!(
-            text_section_color(&shapes, "Launcher update failed"),
+            text_section_color(&shapes, &heading),
             Some(theme::LIGHT.danger),
-            "the 'Launcher update failed' heading must use the JIPipe danger color"
+            "the '{heading}' heading must use the JIPipe danger color"
         );
         // The muted note tells the user the JIPipe flow continues.
         assert!(
@@ -2918,7 +2923,7 @@ mod tests {
 
     #[test]
     fn mockup_state_labels_are_unique() {
-        let mut labels: Vec<&str> = MockupState::ALL.iter().map(|s| s.label()).collect();
+        let mut labels: Vec<String> = MockupState::ALL.iter().map(|s| s.label()).collect();
         let total = labels.len();
         labels.sort_unstable();
         labels.dedup();
@@ -3028,10 +3033,10 @@ mod tests {
         );
         // All seven state labels are available in the control strip…
         for s in MockupState::ALL {
+            let label = s.label();
             assert!(
-                text_section_color(&shapes, s.label()).is_some(),
-                "control strip must offer the state '{}' (labels: {:?})",
-                s.label(),
+                text_section_color(&shapes, &label).is_some(),
+                "control strip must offer the state '{label}' (labels: {:?})",
                 all_text(&shapes)
             );
         }
@@ -3116,7 +3121,7 @@ mod tests {
         app.rx = rx;
         app.poll_messages(&ctx);
         assert!(
-            matches!(&app.state, GuiState::UpdateFailed(m) if m == "Launcher update failed: internal error"),
+            matches!(&app.state, GuiState::UpdateFailed(m) if *m == format!("{} update failed: internal error", channel::PRODUCT_NAME)),
             "the panic must be shown on the UpdateFailed screen, got: {:?}",
             app.state
         );
