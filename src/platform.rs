@@ -1,5 +1,5 @@
 use crate::channel;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Platform {
@@ -48,9 +48,19 @@ pub fn instance_dir() -> PathBuf {
 }
 
 pub fn instance_temp_dir() -> PathBuf {
-    data_dir()
-        .join("instances")
-        .join(format!("{}-temp", channel::INSTANCE_DIR_NAME))
+    instance_temp_dir_for(&instance_dir())
+}
+
+/// The `<name>-temp` sibling of an instance directory: the temp dir that
+/// pairs with it during installs. `instance_temp_dir()` builds on this so
+/// the rule lives in one place, and the install swap in `instance.rs` derives
+/// the same sibling from the instance dir it is given; an instance.rs test
+/// pins both derivations to this rule (work item #14).
+pub fn instance_temp_dir_for(instance_dir: &Path) -> PathBuf {
+    match instance_dir.file_name() {
+        Some(name) => instance_dir.with_file_name(format!("{}-temp", name.to_string_lossy())),
+        None => instance_dir.to_path_buf(),
+    }
 }
 
 pub fn jaunch_executable_name(mode: LaunchMode) -> &'static str {

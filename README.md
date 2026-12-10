@@ -93,8 +93,8 @@ The managed JIPipe install itself lives next to the settings file, in the
 `instances` subdirectory (work item #14):
 
 - **JIPipe Volvox:** `instances/volvox` - a legacy `instances/snapshot`
-  directory from before the rename is migrated (renamed in place) to
-  `instances/volvox` on launcher startup
+  directory from before the rename is migrated on launcher startup by
+  renaming it to `instances/volvox` (same volume, no copy)
 - **JIPipe (stable):** `instances/stable`
 
 ## CI/CD

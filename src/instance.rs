@@ -183,6 +183,7 @@ fn flatten_if_single_subdir(dir: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channel;
     use std::io::Write;
 
     #[test]
@@ -398,5 +399,27 @@ mod tests {
         assert!(!temp_dir.exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn platform_temp_dir_rule_is_the_swap_sibling_rule() {
+        // Pins, with pure path algebra on an explicit fake root (never the
+        // real user data dir), the invariant the install comments rely on:
+        // the temp dir the platform pairs with an instance dir is exactly
+        // the `<name>-temp` sibling the swap helper derives from the dir it
+        // is given. instance_temp_dir() builds on the same helper, so the
+        // install extraction target and the swap source can never diverge.
+        let instances = std::env::temp_dir()
+            .join("jipipe-launcher-test-invariant")
+            .join("instances");
+        let instance_dir = instances.join(channel::INSTANCE_DIR_NAME);
+
+        assert_eq!(
+            platform::instance_temp_dir_for(&instance_dir),
+            instance_dir
+                .parent()
+                .unwrap()
+                .join(format!("{}-temp", channel::INSTANCE_DIR_NAME))
+        );
     }
 }
