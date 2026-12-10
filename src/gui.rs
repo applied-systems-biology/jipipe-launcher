@@ -1415,14 +1415,19 @@ fn spawn_worker(
 
                             // macOS: best-effort strip the quarantine flag
                             // from the staged bundle and its inner binary —
-                            // removes one Gatekeeper prompt per update.
+                            // removes one Gatekeeper prompt per update. The
+                            // inner binary is this channel's exe name (the
+                            // hardcoded `jipipe-launcher` was wrong for the
+                            // stable channel).
                             #[cfg(target_os = "macos")]
                             {
                                 if form == self_update::InstallForm::MacosBundle {
                                     let bundle = self_update::staged_source(form, &staging);
                                     let _ = xattr::remove(&bundle, "com.apple.quarantine");
                                     let _ = xattr::remove(
-                                        &bundle.join("Contents/MacOS/jipipe-launcher"),
+                                        &bundle
+                                            .join("Contents/MacOS")
+                                            .join(channel::MACOS_EXE_NAME),
                                         "com.apple.quarantine",
                                     );
                                 }
