@@ -1317,6 +1317,15 @@ fn run_self_update_check_guarded(
     }
 }
 
+/// The launcher version the update poll identifies itself with: always
+/// the running build's published version (work item #18 - the CMS serves
+/// the newest release the requesting client can apply). The parameter is
+/// always sent; there is no opt-out. Pulled out of `spawn_worker` (which
+/// runs inside a thread + network flow) so the wiring is unit-testable.
+fn poll_launcher_version() -> &'static str {
+    self_update::CURRENT_VERSION
+}
+
 fn spawn_worker(
     tx: Sender<ProgressMessage>,
     ctx: egui::Context,
@@ -1326,7 +1335,7 @@ fn spawn_worker(
     std::thread::spawn(move || {
         send_progress(&tx, &ctx, ProgressMessage::CheckingForUpdates);
 
-        match api::fetch_latest_snapshot(&config.api_base_url) {
+        match api::fetch_latest_snapshot(&config.api_base_url, poll_launcher_version()) {
             Ok(snapshot) => {
                 // Launcher self-update check (reuses this same API response).
                 // On any failure — including a panic, which
@@ -1809,6 +1818,16 @@ fn now_iso8601() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_poll_identifies_the_running_build_version() {
+        // Work item #18: the update poll must carry the RUNNING build's
+        // version (never a placeholder or an empty string) so the CMS can
+        // walk stale clients up the compatibility chain. `spawn_worker`
+        // feeds exactly this value to `api::fetch_latest_snapshot`.
+        assert_eq!(poll_launcher_version(), self_update::CURRENT_VERSION);
+        assert!(!poll_launcher_version().is_empty());
+    }
 
     #[test]
     fn countdown_remaining_counts_down_and_expires() {
