@@ -2781,11 +2781,14 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn staged_source_macos_uses_the_found_bundle_regardless_of_name() {
-        // Rename bridge: the archive carries `JIPipe.app` while the
-        // compile-time constant (bridge era) still names the old product.
+        // Rename bridge: the archive carries a bundle whose name differs
+        // from the compile-time constant (`Renamed.app` is never a channel
+        // constant: in the bridge era the constant was the legacy name, and
+        // since the rename release (#12) it is `JIPipe.app` /
+        // `JIPipe Volvox.app`).
         let dir = scratch("staged-source-found");
         let staging = dir.join("staging");
-        let bundle = staging.join("extract").join("JIPipe.app");
+        let bundle = staging.join("extract").join("Renamed.app");
         fs::create_dir_all(&bundle).unwrap();
 
         assert_ne!(
@@ -2823,12 +2826,13 @@ mod tests {
     #[test]
     fn resolve_staged_macos_bundle_uses_the_found_bundle() {
         // Parent side of the rename bridge: the archive's only .app
-        // directory wins, whatever its name — a zip carrying the renamed
-        // `JIPipe.app` must stage as the update item instead of being
-        // rejected as "Staged bundle ... is missing after extraction".
+        // directory wins, whatever its name: a zip whose bundle name
+        // differs from the constant must stage as the update item instead
+        // of being rejected as "Staged bundle ... is missing after
+        // extraction".
         let dir = scratch("resolve-staged-found");
         let extract = dir.join("extract");
-        let bundle = extract.join("JIPipe.app");
+        let bundle = extract.join("Renamed.app");
         fs::create_dir_all(&bundle).unwrap();
 
         assert_ne!(
