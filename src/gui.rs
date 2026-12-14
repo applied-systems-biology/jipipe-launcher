@@ -5,6 +5,7 @@ use crate::download::{self, DownloadProgress};
 use crate::instance;
 use crate::launcher;
 use crate::platform::LaunchMode;
+use crate::running;
 use crate::self_update;
 use crate::theme;
 use crate::widgets;
@@ -34,6 +35,14 @@ pub enum ProgressMessage {
     /// user's choice on the update prompt. Carries the fetched snapshot
     /// (for the download phase) and the currently installed version.
     UpdateAvailable {
+        snapshot: api::SnapshotInfo,
+        current: String,
+    },
+    /// Issue #19: an update is available, but a JIPipe process currently
+    /// runs from the instance dir, so nothing may be downloaded. The
+    /// worker hands over the snapshot and leaves the prompt BLOCKED; the
+    /// GUI re-checks "still running?" live and unblocks on exit.
+    InstanceRunning {
         snapshot: api::SnapshotInfo,
         current: String,
     },
@@ -224,6 +233,13 @@ pub struct LauncherApp {
     /// Whether the countdown may still auto-start updates in this session
     /// (`false` after the user cancelled a download — no cancel loops).
     countdown_armed: bool,
+    /// Issue #19: the update prompt is blocked because JIPipe runs from the
+    /// instance dir. Set by [`ProgressMessage::InstanceRunning`]; cleared by
+    /// the live re-check once JIPipe has exited.
+    update_blocked: bool,
+    /// When the running-instance re-check last ran (`None`: never). Throttles
+    /// the process scan to [`RUNNING_CHECK_INTERVAL`].
+    running_checked_at: Option<std::time::Instant>,
     /// Preview mode: no update-check worker, plus in-window controls to
     /// switch states, themes and launch mode (for inspecting the UI without
     /// triggering a real download).
@@ -264,6 +280,8 @@ impl LauncherApp {
             pending_snapshot: None,
             countdown_deadline: None,
             countdown_armed: true,
+            update_blocked: false,
+            running_checked_at: None,
             mockup,
             config_path_override: None,
             mockup_theme: MockupTheme::FollowSystem,
@@ -307,6 +325,8 @@ impl LauncherApp {
             pending_snapshot: None,
             countdown_deadline: None,
             countdown_armed: true,
+            update_blocked: false,
+            running_checked_at: None,
             mockup: false,
             config_path_override: None,
             mockup_theme: MockupTheme::FollowSystem,
@@ -536,6 +556,7 @@ impl LauncherApp {
                         "Retry",
                         widgets::ButtonStyle::Secondary,
                         icons,
+                        true,
                     )
                     .clicked();
                     let close = widgets::button(
@@ -544,6 +565,7 @@ impl LauncherApp {
                         "Close",
                         widgets::ButtonStyle::Secondary,
                         icons,
+                        true,
                     )
                     .clicked();
                     if retry {
@@ -607,6 +629,7 @@ impl LauncherApp {
                         "Cancel",
                         widgets::ButtonStyle::Secondary,
                         icons,
+                        true,
                     )
                     .clicked()
                 {
@@ -670,9 +693,16 @@ impl LauncherApp {
         // instance dir still exists — never render a trailing blank.
         let current = if current.is_empty() { "unknown" } else { current };
 
+        // Issue #19: the countdown only arms when the prompt is unblocked —
+        // a running JIPipe must never trigger the auto-update. (The
+        // `deadline.is_none()` guard stays at the call site: re-arming on
+        // every frame would push a running countdown forward forever.)
         if self.countdown_deadline.is_none()
-            && self.config.auto_update
-            && self.countdown_armed
+            && countdown_should_arm(
+                self.config.auto_update,
+                self.countdown_armed,
+                self.update_blocked,
+            )
         {
             self.countdown_deadline =
                 Some(std::time::Instant::now() + std::time::Duration::from_secs(COUNTDOWN_SECS));
@@ -736,6 +766,22 @@ impl LauncherApp {
                     ui.hyperlink_to("here", url);
                 });
             }
+            if self.update_blocked {
+                // Issue #19: the update cannot run while JIPipe is open.
+                // Say so (a silently disabled button is a Support ticket);
+                // rendering keeps re-checking, so the notice clears by
+                // itself once JIPipe is closed.
+                ui.add_space(6.0);
+                Self::prompt_info_row(
+                    ui,
+                    widgets::Icon::Info,
+                    &format!(
+                        "{} is currently running. Close it to install the update.",
+                        channel::PRODUCT_NAME
+                    ),
+                    row_icons,
+                );
+            }
             ui.add_space(10.0);
 
             let mut checked = self.config.auto_update;
@@ -747,7 +793,11 @@ impl LauncherApp {
                     let _ = self.config.save();
                 }
                 if checked {
-                    if self.countdown_armed {
+                    if countdown_should_arm(
+                        self.config.auto_update,
+                        self.countdown_armed,
+                        self.update_blocked,
+                    ) {
                         self.countdown_deadline = Some(
                             std::time::Instant::now()
                                 + std::time::Duration::from_secs(COUNTDOWN_SECS),
@@ -776,6 +826,10 @@ impl LauncherApp {
                 Some(n) => format!("Update ({n}s)"),
                 None => "Update".to_string(),
             };
+            // Issue #19: while a JIPipe process runs from the instance dir,
+            // the update must not start — the button is disabled and the
+            // prompt carries the notice instead.
+            let update_enabled = update_button_enabled(self.update_blocked);
             ui.horizontal(|ui| {
                 if widgets::button(
                     ui,
@@ -783,6 +837,7 @@ impl LauncherApp {
                     "Cancel",
                     widgets::ButtonStyle::Secondary,
                     icons,
+                    true,
                 )
                 .clicked()
                 {
@@ -795,6 +850,7 @@ impl LauncherApp {
                         &update_label,
                         widgets::ButtonStyle::Primary,
                         icons,
+                        update_enabled,
                     )
                     .clicked()
                     {
@@ -806,6 +862,7 @@ impl LauncherApp {
                         "Skip",
                         widgets::ButtonStyle::Secondary,
                         icons,
+                        true,
                     )
                     .clicked()
                     {
@@ -1124,6 +1181,16 @@ impl LauncherApp {
                 }
                 ProgressMessage::UpdateAvailable { snapshot, current } => {
                     self.pending_snapshot = Some(snapshot.clone());
+                    self.update_blocked = false;
+                    self.state = GuiState::UpdateAvailable {
+                        snapshot: snapshot.clone(),
+                        current: current.clone(),
+                    };
+                }
+                ProgressMessage::InstanceRunning { snapshot, current } => {
+                    self.pending_snapshot = Some(snapshot.clone());
+                    self.update_blocked = true;
+                    self.countdown_deadline = None;
                     self.state = GuiState::UpdateAvailable {
                         snapshot: snapshot.clone(),
                         current: current.clone(),
@@ -1145,6 +1212,21 @@ impl eframe::App for LauncherApp {
         }
 
         self.poll_messages(ctx);
+
+        // Issue #19: while the prompt is blocked by a running JIPipe,
+        // re-check live (throttled) and unblock as soon as JIPipe exits —
+        // the user then gets the normal (auto-update) prompt back without
+        // restarting the launcher.
+        if self.update_blocked && matches!(self.state, GuiState::UpdateAvailable { .. }) {
+            let now = std::time::Instant::now();
+            if running_check_due(self.running_checked_at, now) {
+                self.running_checked_at = Some(now);
+                if clear_running_block(self.update_blocked, !running::is_instance_running()) {
+                    self.update_blocked = false;
+                    ctx.request_repaint();
+                }
+            }
+        }
 
         // Countdown expiry: when the prompt is up and the deadline passed,
         // start the update as if the user had clicked Update.
@@ -1213,7 +1295,8 @@ impl eframe::App for LauncherApp {
                         total: 0,
                         speed_bps: 0.0,
                     };
-                    spawn_download_worker(tx, ctx.clone(), snapshot, self.cancel_flag.clone());
+                    let current = self.config.installed_version.clone().unwrap_or_default();
+                    spawn_download_worker(tx, ctx.clone(), snapshot, self.cancel_flag.clone(), current);
                 }
             }
             UserIntent::SkipUpdate => {
@@ -1553,7 +1636,13 @@ fn spawn_worker(
                     AfterCheck::Install => {
                         // First run (nothing installed yet): install without
                         // asking.
-                        download_worker_body(&tx, &ctx, &snapshot, &cancel_flag);
+                        download_worker_body(
+                            &tx,
+                            &ctx,
+                            &snapshot,
+                            &cancel_flag,
+                            &config.installed_version.clone().unwrap_or_default(),
+                        );
                     }
                 }
             }
@@ -1666,7 +1755,25 @@ fn download_worker_body(
     ctx: &egui::Context,
     snapshot: &api::SnapshotInfo,
     cancel_flag: &Arc<AtomicBool>,
+    current: &str,
 ) {
+    // Issue #19: never download or install while a JIPipe process runs from
+    // the instance directory — on Windows its file locks would break the
+    // install swap, and replacing the files under a working instance is
+    // wrong on every platform. Notify instead: the prompt stays up, blocked,
+    // until JIPipe has exited.
+    if running::is_instance_running() {
+        send_progress(
+            tx,
+            ctx,
+            ProgressMessage::InstanceRunning {
+                snapshot: snapshot.clone(),
+                current: current.to_string(),
+            },
+        );
+        return;
+    }
+
     let download_info = match api::select_platform_download(&snapshot.downloads) {
         Some(d) => d.clone(),
         None => {
@@ -1737,12 +1844,49 @@ fn spawn_download_worker(
     ctx: egui::Context,
     snapshot: api::SnapshotInfo,
     cancel_flag: Arc<AtomicBool>,
+    current: String,
 ) {
-    std::thread::spawn(move || download_worker_body(&tx, &ctx, &snapshot, &cancel_flag));
+    std::thread::spawn(move || {
+        download_worker_body(&tx, &ctx, &snapshot, &cancel_flag, &current)
+    });
 }
 
 /// Length of the update countdown in seconds (the "Update (Ns)" window).
 pub const COUNTDOWN_SECS: u64 = 5;
+
+/// Interval between "is JIPipe still running?" re-checks while the update
+/// prompt is blocked (issue #19). A process scan per frame would be a
+/// syscall storm; one per second recovers within a blink of closing JIPipe.
+pub const RUNNING_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The single countdown-arming rule (issue #19): the auto-update countdown
+/// only arms when the setting is on, the session has not disarmed it — and
+/// no running JIPipe blocks the update. (Whether a deadline is already set
+/// is checked at the call site: arming must not push a running countdown
+/// forward.)
+fn countdown_should_arm(auto_update: bool, session_armed: bool, update_blocked: bool) -> bool {
+    auto_update && session_armed && !update_blocked
+}
+
+/// The Update button is enabled unless a running JIPipe blocks the update.
+fn update_button_enabled(update_blocked: bool) -> bool {
+    !update_blocked
+}
+
+/// Whether the throttled running-instance re-check is due now (`None`:
+/// never checked — check immediately).
+fn running_check_due(
+    last: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    last.map_or(true, |l| now.duration_since(l) >= RUNNING_CHECK_INTERVAL)
+}
+
+/// The live recovery rule (issue #19): a blocked update prompt unblocks
+/// exactly when JIPipe has exited.
+fn clear_running_block(blocked: bool, instance_exited: bool) -> bool {
+    blocked && instance_exited
+}
 
 /// Merge the frame's drawn intent with the countdown expiry: the auto-fire
 /// only applies when the user clicked nothing this frame — an explicit
@@ -2138,6 +2282,118 @@ mod tests {
             });
         });
         assert!(app.countdown_deadline.is_none(), "stays disarmed");
+    }
+
+    #[test]
+    fn instance_running_message_shows_the_blocked_prompt() {
+        // Issue #19: when the worker finds JIPipe already running, it must
+        // NOT download anything — it hands over a blocked prompt instead:
+        // the update prompt shows, but is marked blocked (Update disabled,
+        // countdown never armed) and keeps the snapshot so Skip/Cancel work.
+        let (mut app, tx) = LauncherApp::new_with_channel_for_testing(GuiState::Checking, None);
+        let ctx = egui::Context::default();
+        let snapshot = MockupState::UpdateAvailable.to_state("7.3.3212");
+        let GuiState::UpdateAvailable { snapshot, .. } = snapshot else {
+            panic!()
+        };
+        tx.send(ProgressMessage::InstanceRunning {
+            snapshot,
+            current: "6.1.2403".into(),
+        })
+        .unwrap();
+        app.poll_messages(&ctx);
+        assert!(matches!(app.state, GuiState::UpdateAvailable { .. }));
+        assert!(
+            app.update_blocked,
+            "the prompt must be marked blocked while JIPipe runs"
+        );
+        assert!(
+            app.pending_snapshot.is_some(),
+            "the snapshot is kept so Skip/Cancel keep working"
+        );
+        // Rendering the blocked prompt must never arm the auto-update
+        // countdown: the countdown would silently start a download.
+        render_once(&mut app, &ctx);
+        assert!(
+            app.countdown_deadline.is_none(),
+            "auto-update must not fire while JIPipe runs"
+        );
+    }
+
+    #[test]
+    fn blocked_prompt_shows_the_running_notice() {
+        // The blocked prompt must TELL the user why the update is
+        // unavailable instead of silently disabling the button.
+        let (mut app, tx) = LauncherApp::new_with_channel_for_testing(GuiState::Checking, None);
+        let ctx = egui::Context::default();
+        let snapshot = MockupState::UpdateAvailable.to_state("7.3.3212");
+        let GuiState::UpdateAvailable { snapshot, .. } = snapshot else {
+            panic!()
+        };
+        tx.send(ProgressMessage::InstanceRunning {
+            snapshot,
+            current: "6.1.2403".into(),
+        })
+        .unwrap();
+        app.poll_messages(&ctx);
+        let shapes = render_once(&mut app, &ctx);
+        let texts = all_galley_texts(&shapes);
+        assert!(
+            texts.iter().any(|t| t.contains("currently running")),
+            "the blocked prompt must say that {} is running, got: {:?}",
+            channel::PRODUCT_NAME,
+            texts
+        );
+    }
+
+    #[test]
+    fn countdown_should_arm_requires_an_unblocked_prompt() {
+        // The single arming rule: auto-update countdown only when the
+        // setting is on, the session has not disarmed it — and no JIPipe
+        // process is blocking the update (issue #19).
+        assert!(countdown_should_arm(true, true, false));
+        assert!(
+            !countdown_should_arm(true, true, true),
+            "a running JIPipe must block the auto-update countdown"
+        );
+        assert!(!countdown_should_arm(false, true, false));
+        assert!(!countdown_should_arm(true, false, false));
+        assert!(!countdown_should_arm(false, false, true));
+    }
+
+    #[test]
+    fn update_button_enabled_reflects_the_running_block() {
+        assert!(
+            !update_button_enabled(true),
+            "Update must be disabled while JIPipe runs"
+        );
+        assert!(update_button_enabled(false));
+    }
+
+    #[test]
+    fn running_check_due_throttles_the_live_recheck() {
+        // While blocked, the launcher re-checks "is JIPipe still running?"
+        // at a fixed interval (never per frame — the scan costs a syscall
+        // storm otherwise), and the very first check runs immediately.
+        let t0 = std::time::Instant::now();
+        assert!(running_check_due(None, t0), "first check is immediate");
+        assert!(
+            !running_check_due(Some(t0), t0 + RUNNING_CHECK_INTERVAL - std::time::Duration::from_millis(1)),
+            "throttled before the interval elapsed"
+        );
+        assert!(
+            running_check_due(Some(t0), t0 + RUNNING_CHECK_INTERVAL),
+            "due once the interval elapsed"
+        );
+    }
+
+    #[test]
+    fn clear_running_block_requires_jipipe_to_have_exited() {
+        // The live recovery: the block clears exactly when the prompt is
+        // blocked AND no JIPipe process runs anymore.
+        assert!(clear_running_block(true, true), "JIPipe exited: unblock");
+        assert!(!clear_running_block(true, false), "still running: stay blocked");
+        assert!(!clear_running_block(false, false), "not blocked: nothing to clear");
     }
 
     #[test]
@@ -2770,6 +3026,45 @@ mod tests {
     // egui's defaults. `draw_body` is exercised headlessly through
     // `Context::run`, whose `FullOutput.shapes` carry the painted colors.
     // ---------------------------------------------------------------------
+
+    /// Render one frame of the app's current state (test harness): the same
+    /// draw path the real window uses, at the launcher's fixed window size.
+    /// Unlike [`Self::render_shapes`] this drives an EXISTING app, so
+    /// message-driven fields (update block, countdown) participate.
+    fn render_once(
+        app: &mut LauncherApp,
+        ctx: &egui::Context,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let brightness = theme::Brightness::Light;
+        theme::apply(ctx, brightness);
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
+        ));
+        ctx.run(input, |ctx| {
+            let state = app.state.clone();
+            let _ = egui::CentralPanel::default().show(ctx, |ui| {
+                app.draw_body(ui, &state, brightness)
+            });
+        })
+        .shapes
+    }
+
+    /// Every galley text drawn in `shapes` (test harness for content
+    /// assertions on the rendered screen).
+    fn all_galley_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        shapes
+            .iter()
+            .filter_map(|cs| {
+                if let egui::Shape::Text(t) = &cs.shape {
+                    Some(t.galley.text().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
 
     fn render_shapes(state: GuiState, system_theme: egui::Theme) -> Vec<egui::epaint::ClippedShape> {
         let ctx = egui::Context::default();

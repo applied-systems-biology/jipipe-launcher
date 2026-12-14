@@ -11,6 +11,7 @@ mod gui;
 mod instance;
 mod launcher;
 mod platform;
+mod running;
 mod self_update;
 mod theme;
 mod widgets;
