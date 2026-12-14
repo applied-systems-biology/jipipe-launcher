@@ -789,8 +789,10 @@ pub fn append_self_update_log(line: &str) {
 
 /// The testable core of [`append_self_update_log`]: appends
 /// `[<unix time> <pid>] <line>` to `path`, starting a fresh file once the
-/// existing one grew past `max_bytes`.
-fn append_log_line_at(path: &Path, max_bytes: u64, now_unix: i64, pid: u32, line: &str) {
+/// existing one grew past `max_bytes`. Also shared with the launch log
+/// (`launcher.rs`, issue #19) so both diagnostics logs rotate and format
+/// identically.
+pub(crate) fn append_log_line_at(path: &Path, max_bytes: u64, now_unix: i64, pid: u32, line: &str) {
     if let Ok(meta) = std::fs::metadata(path) {
         if meta.len() > max_bytes {
             let _ = std::fs::remove_file(path);
