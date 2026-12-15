@@ -66,18 +66,25 @@ pub fn pixel_snapped(rect: Rect) -> Rect {
 /// [`theme::BUTTON_CORNER_RADIUS`]; hover/pressed fill is the base fill
 /// passed through [`theme::darker`] (Java `Color.darker()`), matching
 /// `JIPipeDesktopRoundedButtonUI`.
+///
+/// `enabled = false` paints the label muted and swallows clicks (issue #19:
+/// the update prompt's Update button while JIPipe is running).
 pub fn button(
     ui: &mut Ui,
     icon: Option<Icon>,
     label: &str,
     style: ButtonStyle,
     icons: Option<&theme::IconSet>,
+    enabled: bool,
 ) -> Response {
     let p = palette_of(ui);
     let (fill, stroke_color, text_color) = match style {
         ButtonStyle::Secondary => (p.button_background, p.border, p.text),
         ButtonStyle::Primary => (p.primary_fill, p.primary_fill, p.primary_text),
     };
+    // A disabled button keeps its shape but recedes: muted label, no hover
+    // feedback, and the response never becomes clickable.
+    let text_color = if enabled { text_color } else { p.muted };
 
     let galley = ui.painter().layout_no_wrap(
         label.to_owned(),
@@ -93,13 +100,24 @@ pub fn button(
     if icon.is_some() {
         width += icon_size + icon_gap;
     }
-    let (rect, response) = ui.allocate_exact_size(vec2(width, height), egui::Sense::click());
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), sense);
     // Fractional galley widths would put the icon/text on subpixels; the
     // painted button (and everything inside it) sits on the pixel grid.
     let rect = pixel_snapped(rect);
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
 
-    let interact_fill = if response.is_pointer_button_down_on() || response.hovered() {
+    let interact_fill = if enabled
+        && (response.is_pointer_button_down_on() || response.hovered())
+    {
         theme::darker(fill)
     } else {
         fill
@@ -273,6 +291,7 @@ mod tests {
                 "Update (5s)",
                 ButtonStyle::Primary,
                 Some(icons.set(theme::Brightness::Light, theme::IconSize::Button)),
+                true,
             );
         });
         assert!(
@@ -297,6 +316,7 @@ mod tests {
                 "Cancel",
                 ButtonStyle::Secondary,
                 Some(icons.set(theme::Brightness::Light, theme::IconSize::Button)),
+                true,
             );
         });
         assert!(rect_fills(&shapes).contains(&theme::LIGHT.button_background));
@@ -386,5 +406,95 @@ mod tests {
             });
         });
         assert!(checked, "clicking the checkbox must toggle it");
+    }
+
+    #[test]
+    fn disabled_button_ignores_clicks() {
+        // Issue #19: the update prompt's Update button is disabled while
+        // JIPipe runs. A disabled button must paint muted AND swallow the
+        // click (the caller's `clicked()` stays false even when the user
+        // presses exactly on it).
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, theme::Brightness::Light);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 300.0));
+        let rect_cell = Rc::new(RefCell::new(egui::Rect::NOTHING));
+        let rc = rect_cell.clone();
+
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(screen);
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                *rc.borrow_mut() =
+                    button(ui, None, "Update", ButtonStyle::Primary, None, false).rect;
+            });
+        });
+        let rect = rect_cell.borrow().to_owned();
+        assert_ne!(rect, egui::Rect::NOTHING, "widget must have been placed");
+
+        let press = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerButton {
+                pos: rect.center(),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let release = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerButton {
+                pos: rect.center(),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let clicked = Rc::new(RefCell::new(false));
+        let rc2 = clicked.clone();
+        ctx.run(press, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = button(ui, None, "Update", ButtonStyle::Primary, None, false);
+            });
+        });
+        ctx.run(release, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let response = button(ui, None, "Update", ButtonStyle::Primary, None, false);
+                if response.clicked() {
+                    *rc2.borrow_mut() = true;
+                }
+            });
+        });
+        assert!(
+            !*clicked.borrow(),
+            "a disabled button must never report clicked()"
+        );
+    }
+
+    #[test]
+    fn disabled_button_renders_muted_label() {
+        // The disabled Update button must LOOK disabled: its label paints in
+        // the palette's muted color instead of the primary text color.
+        let shapes = widget_shapes(theme::Brightness::Light, |ui| {
+            button(ui, None, "Update", ButtonStyle::Primary, None, false);
+        });
+        let muted = theme::LIGHT.muted;
+        let label_color = shapes.iter().find_map(|cs| {
+            if let egui::Shape::Text(t) = &cs.shape {
+                if t.galley.text() == "Update" {
+                    return t.galley.job.sections.first().map(|s| s.format.color);
+                }
+            }
+            None
+        });
+        assert_eq!(
+            label_color,
+            Some(muted),
+            "a disabled button's label must paint muted"
+        );
     }
 }
