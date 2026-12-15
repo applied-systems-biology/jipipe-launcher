@@ -82,7 +82,7 @@ fn main() {
         ..Default::default()
     };
 
-    let _ = eframe::run_native(
+    if let Err(error) = eframe::run_native(
         channel::WINDOW_TITLE,
         options,
         Box::new(move |cc| {
@@ -98,8 +98,74 @@ fn main() {
                 mockup,
             )))
         }),
-    );
+    ) {
+        report_startup_failure(&error);
+    }
 }
+
+/// True when the eframe startup error is an OpenGL/graphics-context failure:
+/// a missing OpenGL driver (VirtualBox without 3D acceleration, a VM/RDP
+/// session, a headless X server, ...). eframe initializes a glow (OpenGL)
+/// context before the first frame, and without a working OpenGL 2.0+ driver
+/// `run_native` returns immediately.
+fn is_gl_failure(error: &eframe::Error) -> bool {
+    match error {
+        eframe::Error::Glutin(_) | eframe::Error::NoGlutinConfigs(..) => true,
+        eframe::Error::OpenGL(_) => true,
+        _ => false,
+    }
+}
+
+/// Builds the user-visible message for a startup failure. OpenGL failures
+/// include the two fixes that resolve them on a VM/remote session; other
+/// failures report the raw error only.
+fn startup_failure_message(raw_error: &str, is_gl: bool) -> String {
+    if is_gl {
+        format!(
+            "JIPipe Launcher could not initialize OpenGL, so the window cannot be shown.\n\n\
+             This is usually caused by a missing or outdated graphics driver.\n\
+             \u{2022} In a virtual machine (e.g. VirtualBox), enable 3D acceleration in the VM settings.\n\
+             \u{2022} On a remote/headless session, start the launcher locally or install a software OpenGL driver.\n\
+             \u{2022} Otherwise, update your graphics driver.\n\n\
+             Technical details: {raw_error}"
+        )
+    } else {
+        format!("JIPipe Launcher failed to start.\n\nTechnical details: {raw_error}")
+    }
+}
+
+/// Reports a startup failure so the user actually sees it: prints to stderr
+/// (visible on Linux/macOS and Windows consoles) and, on Windows — where the
+/// binary is a GUI-subsystem app with no console — shows a native message box.
+/// Then exits with a non-zero status instead of silently returning 0.
+fn report_startup_failure(error: &eframe::Error) -> ! {
+    let message = startup_failure_message(&error.to_string(), is_gl_failure(error));
+    eprintln!("{}", message);
+    show_error_dialog(channel::WINDOW_TITLE, &message);
+    std::process::exit(1);
+}
+
+#[cfg(target_os = "windows")]
+fn show_error_dialog(title: &str, message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let to_wide = |s: &str| -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    };
+    let text = to_wide(message);
+    let caption = to_wide(title);
+    // SAFETY: both buffers are NUL-terminated UTF-16 strings that outlive the call.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn show_error_dialog(_title: &str, _message: &str) {}
 
 fn detect_mode(args: &[String]) -> LaunchMode {
     // Check for --mode flag
@@ -216,6 +282,43 @@ mod tests {
         assert!(detect_mockup(&["jipipe-launcher".to_string(), "--mockup".to_string()]));
         // Flag can appear anywhere in the arg list.
         assert!(detect_mockup(&["--mockup".to_string(), "jipipe-launcher".to_string()]));
+    }
+
+    #[test]
+    fn startup_failure_message_for_gl_failure_is_actionable() {
+        // OpenGL context creation failed (e.g. VirtualBox without 3D
+        // acceleration): the message must name OpenGL and give the two
+        // fixes the VM user needs (enable 3D acceleration / install a
+        // graphics driver that provides OpenGL).
+        let msg = startup_failure_message("failed to create an OpenGL context: boom", true);
+        assert!(msg.contains("OpenGL"), "message: {msg}");
+        assert!(msg.contains("3D acceleration"), "message: {msg}");
+        assert!(msg.contains("graphics driver"), "message: {msg}");
+        assert!(msg.contains("boom"), "raw error should be included: {msg}");
+    }
+
+    #[test]
+    fn is_gl_failure_classifies_opengl_error_as_gl() {
+        // The OpenGL painter error (egui_glow requires OpenGL 2.0+) is a GL
+        // failure — it happens when the driver has no usable GL context.
+        let error = eframe::Error::OpenGL("egui_glow requires opengl 2.0+".to_owned().into());
+        assert!(is_gl_failure(&error));
+    }
+
+    #[test]
+    fn is_gl_failure_classifies_app_creation_as_non_gl() {
+        let error = eframe::Error::AppCreation("user code failed".into());
+        assert!(!is_gl_failure(&error));
+    }
+
+    #[test]
+    fn startup_failure_message_for_other_failure_has_no_gl_hint() {
+        // Non-GL startup failures (e.g. winit/event loop) must still be
+        // reported with the raw error but without irrelevant OpenGL advice.
+        let msg = startup_failure_message("some other error", false);
+        assert!(msg.contains("some other error"), "message: {msg}");
+        assert!(!msg.contains("3D acceleration"), "message: {msg}");
+        assert!(!msg.contains("graphics driver"), "message: {msg}");
     }
 
     #[test]
